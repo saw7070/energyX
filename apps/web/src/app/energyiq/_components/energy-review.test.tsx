@@ -814,12 +814,15 @@ describe("the readings behind each point to check", () => {
       await act(async () => root.render(<EnergyReviewDocument review={review} />));
       const card = () => host.querySelectorAll("#er-checks .er-checks > li")[review.checks.indexOf(stoppedCheck())] as HTMLElement;
       expect(card().querySelector(".er-rd")).toBeNull();
+      // The small chart is in the card from the start.
+      expect(card().querySelector(".er-rd-mini")).not.toBeNull();
       const toggle = card().querySelector<HTMLButtonElement>("button.er-rd-toggle")!;
-      expect(toggle.textContent).toBe("Show the readings");
+      expect(toggle.textContent).toBe("Open the full chart");
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
       await act(async () => toggle.click());
       expect(card().classList.contains("er-open")).toBe(true);
-      expect(toggle.textContent).toBe("Hide the readings");
+      expect(card().querySelector(".er-rd-mini")).toBeNull();
+      expect(toggle.textContent).toBe("Hide the full chart");
       const chart = card().querySelector(".er-rd")!;
       expect(chart.querySelector(".er-fig-title")!.textContent).toBe("Linkway lights");
       expect([...chart.querySelectorAll(".er-rd-figs small")].map(item => item.textContent)).toEqual(["Total", "Cost (incl. GST)", "Usual day", "Days in use"]);
@@ -852,6 +855,36 @@ describe("the readings behind each point to check", () => {
       await act(async () => toggle.click());
       expect(card().querySelector(".er-rd")).toBeNull();
       expect(card().classList.contains("er-open")).toBe(false);
+      expect(card().querySelector(".er-rd-mini")).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows a small chart in every card: a readout on pointing, and a day's click opens the full chart on that day", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); vi.stubGlobal("React", React);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<EnergyReviewDocument review={review} />));
+      const withReadings = review.checks.filter(check => check.readings);
+      expect(host.querySelectorAll("#er-checks .er-rd-mini")).toHaveLength(withReadings.length);
+      const card = () => host.querySelectorAll("#er-checks .er-checks > li")[review.checks.indexOf(stoppedCheck())] as HTMLElement;
+      const mini = card().querySelector(".er-rd-mini")!;
+      expect(mini.querySelector(".er-rd-mini-cap")!.textContent).toContain("Linkway lights · each day");
+      expect(mini.querySelector('svg[aria-label="Energy each day for Linkway lights"]')).not.toBeNull();
+      expect(mini.querySelectorAll("svg circle").length).toBe(DATES.filter(date => date >= "2026-11-05").length);
+      const days = [...mini.querySelectorAll<SVGRectElement>("svg rect.er-hit")];
+      expect(days).toHaveLength(DATES.length);
+      await act(async () => { days[1]!.dispatchEvent(new PointerEvent("pointerover", { bubbles: true })); });
+      expect(mini.querySelector(".er-rd-mini-tip")!.textContent).toBe("Tue 3 Nov · 1.80 kWhClick for the full chart of this day");
+      await act(async () => days[1]!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+      expect(card().classList.contains("er-open")).toBe(true);
+      expect(card().querySelector(".er-rd-mini")).toBeNull();
+      expect(card().querySelector('.er-rd svg[aria-label="Energy each hour for Linkway lights on Tue 3 Nov"]')).not.toBeNull();
     } finally {
       await act(async () => root.unmount());
       host.remove();
@@ -864,7 +897,8 @@ describe("the readings behind each point to check", () => {
     expect(html).toContain('class="er-rd"');
     expect(html).toContain('aria-label="Energy each day for Linkway lights"');
     expect(html).toContain("<title>Tue 3 Nov · 1.80 kWh</title>");
-    expect(html).not.toContain("Show the readings");
+    expect(html).not.toContain("Open the full chart");
+    expect(html).not.toContain("er-rd-mini");
     expect(html).not.toContain("er-hit");
     expect(plain(html)).not.toMatch(/undefined|NaN|\{\w+\}/);
   });
