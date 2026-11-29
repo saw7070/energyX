@@ -250,6 +250,18 @@ export const ENERGY_REVIEW_CSS = `
 .eiq-energy-review .er-rd-key i.er-rd-usual{width:18px;height:0;border-radius:0;border-top:2px dashed var(--er-bronze)}
 .eiq-energy-review .er-rd-key i.er-rd-none{width:9px;height:9px;border-radius:50%;border:1.5px dashed #A9B8B1;background:#fff}
 .eiq-energy-review .er-tip .er-tip-go{display:block;margin-top:4px;font-size:11.5px;color:#9FD3BC}
+.eiq-energy-review .er-rd-mini{grid-column:2;margin-top:12px}
+.eiq-energy-review .er-rd-mini-cap{display:flex;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--er-faint);margin-bottom:4px}
+.eiq-energy-review .er-rd-mini-cap span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.eiq-energy-review .er-rd-mini-cap span:last-child{flex:none}
+.eiq-energy-review .er-rd-mini-plot{position:relative}
+.eiq-energy-review .er-rd-mini-plot svg{display:block;overflow:visible}
+.eiq-energy-review svg text.er-rd-mini-val{font-size:9.5px;font-weight:650;fill:var(--er-ink)}
+.eiq-energy-review .er-rd-mini-tip{position:absolute;bottom:100%;z-index:4;pointer-events:none;padding:6px 9px;border-radius:8px;background:var(--er-ink);color:#fff;font-size:11.5px;line-height:1.4;white-space:nowrap;transform:translate(-50%,-6px);box-shadow:0 10px 22px -12px rgba(16,24,20,.55)}
+.eiq-energy-review .er-rd-mini-tip.er-left{transform:translate(-12%,-6px)}
+.eiq-energy-review .er-rd-mini-tip.er-right{transform:translate(-88%,-6px)}
+.eiq-energy-review .er-rd-mini-tip b{font-weight:650}
+.eiq-energy-review .er-rd-mini-tip span{display:block;color:#9FD3BC;font-size:11px}
 @media (max-width:560px){.eiq-energy-review .er-rd{padding:12px 12px 10px}.eiq-energy-review .er-rd-figs b{font-size:15.5px}}
 .eiq-energy-review .er-follow{list-style:none;margin-top:16px;display:grid;gap:10px}
 .eiq-energy-review .er-follow li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px;align-items:start;padding:14px 18px;border:1px solid var(--er-line);border-radius:14px;background:#fff}
@@ -935,36 +947,84 @@ const inUseSpan = (row: ReadonlyArray<number | null> | undefined, locale: Energy
 };
 
 /**
- * A point to check, with the readings of the meter it names behind "Show the readings". On the live page the chart opens
- * in the card (which then takes the whole row); a saved or downloaded copy shows it open, month view, without moving parts.
+ * A point to check, with the readings of the meter it names. On the live page a small chart of the days sits in the card
+ * all the time; "Open the full chart", or a click on one of its days, opens the full chart in the card (which then takes
+ * the whole row). A saved or downloaded copy shows the full chart open, month view, without moving parts.
  */
 function CheckCard({ check, index, review, live, onCheckFeedback, t }: { check: EnergyReviewCheck; index: number; review: EnergyReview; live: boolean; onCheckFeedback?: ((check: { key: string; title: string }) => void) | undefined; t: T }) {
   const [open, setOpen] = useState(false);
+  // The day the full chart opens on, hour by hour, when it was opened from a day of the small chart.
+  const [startDay, setStartDay] = useState<string | null>(null);
   const readings = check.readings;
   const shown = !!readings && (!live || open);
   const ask = live && onCheckFeedback && check.key;
   return <li className={shown ? "er-open" : undefined}>
     <b>{String(index + 1).padStart(2, "0")}</b><p><strong>{check.title}</strong>{check.text}</p>
+    {live && readings && !open && <MiniReadings readings={readings} review={review} t={t} onOpenDay={day => { setStartDay(day); setOpen(true); }} />}
     {live && (readings || ask) && <div className="er-check-links">
-      {readings && <button type="button" className="er-link er-rd-toggle" aria-expanded={open} aria-label={t(open ? "readings.hideAria" : "readings.showAria", { name: readings.name })} onClick={() => setOpen(value => !value)}>
+      {readings && <button type="button" className="er-link er-rd-toggle" aria-expanded={open} aria-label={t(open ? "readings.hideAria" : "readings.showAria", { name: readings.name })} onClick={() => { setStartDay(null); setOpen(value => !value); }}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11" /><path d="M10 20V5" /><path d="M15 20v-6" /><path d="M20 20V9" /></svg>{t(open ? "readings.hide" : "readings.show")}
       </button>}
       {ask && <button type="button" className="er-ask" aria-label={t("checks.askAria", { title: check.title })} onClick={() => onCheckFeedback({ key: check.key, title: check.title })}>{t("checks.ask")}</button>}
     </div>}
-    {shown && <CheckReadings readings={readings} review={review} live={live} t={t} />}
+    {shown && <CheckReadings readings={readings} review={review} live={live} t={t} startDay={startDay} />}
   </li>;
+}
+
+/**
+ * The small chart always in the card: one bar per day, the day the point is about picked out with its value, dotted
+ * markers on days with no readings. Pointing at a day names it and its kWh; clicking it opens the full chart on that day.
+ */
+function MiniReadings({ readings, review, t, onOpenDay }: { readings: Readings; review: EnergyReview; t: T; onOpenDay: (day: string) => void }) {
+  const { days, focus } = readings;
+  const [hover, setHover] = useState<number | null>(null);
+  const width = 240, height = 58, base = 52;
+  const peak = Math.max(0.001, ...days.map(day => day.kwh ?? 0));
+  const top = peak * (focus ? 1.32 : 1.12);
+  const y = (value: number) => base - value / top * (base - 4);
+  const slot = width / Math.max(days.length, 1);
+  const barW = Math.max(2, Math.min(10, slot * 0.62));
+  const day = hover == null ? null : days[hover]!;
+  return <div className="er-rd-mini">
+    <div className="er-rd-mini-cap"><span>{t("readings.miniCap", { name: readings.name })}</span><span>{review.cover.period[0] ?? ""}</span></div>
+    <div className="er-rd-mini-plot">
+      <svg viewBox={`0 0 ${width} ${height}`} width="100%" role="img" aria-label={t("readings.chartAria", { name: readings.name })} onPointerLeave={event => { if (event.pointerType === "mouse") setHover(null); }}>
+        <line x1={0} x2={width} y1={base} y2={base} stroke="#C9D3CE" />
+        {days.map((item, index) => {
+          const x = slot * index + (slot - barW) / 2;
+          const picked = focus === item.date;
+          const colour = focus ? picked ? BRONZE : "#9EC2B3" : P[0];
+          const dim = hover != null && hover !== index;
+          return <g key={item.date}>
+            {item.kwh == null
+              ? <circle cx={x + barW / 2} cy={base - 3} r={2} fill="#fff" stroke="#A9B8B1" strokeDasharray="2 1.5" opacity={dim ? 0.45 : 1} />
+              : item.kwh > 0.005 ? <path className="er-rd-bar er-dim" d={topRounded(x, y(item.kwh), barW, Math.max(1.5, base - y(item.kwh)), 2)} fill={colour} opacity={dim ? 0.45 : 1} />
+              : <rect x={x} y={base - 1} width={barW} height={1} fill="#C9D6D0" />}
+            {picked && item.kwh != null && <text className="er-rd-mini-val" x={Math.min(Math.max(x + barW / 2, 26), width - 26)} y={y(item.kwh) - 4} textAnchor="middle">{kwhFine(item.kwh)}</text>}
+            <rect className="er-hit" x={slot * index} y={0} width={slot} height={height} tabIndex={0} style={{ cursor: "pointer" }}
+              aria-label={t("readings.barAria", { label: item.label, value: item.kwh == null ? t("readings.noReading") : kwhFine(item.kwh) })}
+              onPointerEnter={() => setHover(index)} onFocus={() => setHover(index)} onBlur={() => setHover(null)} onClick={() => onOpenDay(item.date)}
+              onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpenDay(item.date); } }} />
+          </g>;
+        })}
+      </svg>
+      {day && hover != null && <div className={`er-rd-mini-tip${(hover + 0.5) / days.length < 0.2 ? " er-left" : (hover + 0.5) / days.length > 0.8 ? " er-right" : ""}`} role="status" style={{ left: `${(hover + 0.5) / days.length * 100}%` }}>
+        <b>{day.label}</b> · {day.kwh == null ? t("readings.noReading") : kwhFine(day.kwh)}<span>{t("readings.miniOpen")}</span>
+      </div>}
+    </div>
+  </div>;
 }
 
 /**
  * The readings chart: the review's days as bars (the day the point is about picked out), and any day hour by hour
  * against the site's hours. Pointing at a bar shows its figures; clicking a day opens its hours.
  */
-function CheckReadings({ readings, review, live, t }: { readings: Readings; review: EnergyReview; live: boolean; t: T }) {
+function CheckReadings({ readings, review, live, t, startDay = null }: { readings: Readings; review: EnergyReview; live: boolean; t: T; startDay?: string | null | undefined }) {
   const { days, hours, focus, usualKwh, band } = readings;
   const locale = review.locale;
   const lastRead = [...days].reverse().find(day => day.kwh != null)?.date ?? days.at(-1)?.date ?? "";
-  const [view, setView] = useState<"month" | "day">("month");
-  const [date, setDate] = useState(focus ?? lastRead);
+  const [view, setView] = useState<"month" | "day">(startDay ? "day" : "month");
+  const [date, setDate] = useState(startDay ?? focus ?? lastRead);
   const [hover, setHover] = useState<number | null>(null);
   // Down to phone width: the readings chart fits its box rather than scrolling.
   const [ref, measured] = useWidth(680, 240);
