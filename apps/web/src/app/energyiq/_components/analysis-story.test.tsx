@@ -67,12 +67,12 @@ describe("DecisionSummary", () => {
     const lightsData: AnalysisData = { ...data, projectName: "Estate", current: { project: estate, spaces: [] }, holidays: new Map([["2026-08-10", "National Day observed"]]), openingHours: nights, hoursMeaning: "lights_on" };
     const markup = renderToStaticMarkup(<DecisionSummary data={lightsData} days={scopeDays(estate, lightsData.holidays)} anomalies={[]} floor={null} rate={0.3} />).replace(/<!-- -->/g, "");
     // 1 of 253 kWh a day is daytime use: a calm headline.
-    expect(markup).toContain("The lights ran at night as planned: only");
+    expect(markup).toContain("No lights were left on in the daytime: only");
     expect(markup).not.toContain("after working hours");
     expect(markup).toContain("Lights-on hours are <span class=\"font-medium text-slate-900\">19:00 → 07:00 next day</span>");
     expect(markup).toContain("In the daytime");
     expect(markup).toContain("What stays on in the daytime");
-    expect(markup).toContain("Almost all the energy is used during the lights-on hours, as planned.");
+    expect(markup).toContain("Almost all the energy is used at night, when the lights should be on. No lights are being left on in the daytime.");
     expect(markup).not.toContain("Public holidays");
     expect(markup).not.toContain("Weekends");
   });

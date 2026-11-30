@@ -133,7 +133,8 @@ describe("meters that are always on by design", () => {
     expect(use.kwh).toBeCloseTo(8.4 + 3, 9);
     expect(use.share).toBeCloseTo(11.4 / TOTAL, 9);
     expect(marked.headlineTopic).toBe("night");
-    expect(marked.title).toEqual({ before: "The lights run ", emphasis: "at night, as planned" });
+    expect(marked.title).toEqual({ before: "No lights left on ", emphasis: "in the daytime" });
+    expect(marked.headline).toBe("No lights left on in the daytime: only 2% of the electricity was used between 7 am and 7 pm, when the lights should be off.");
     expect(marked.keyFigures[3]).toEqual({ value: "1.9%", label: "used in the daytime (11.4 kWh)" });
     // The totals do not change.
     expect(marked.lede).toContain(`used **${Math.round(TOTAL)} kWh**`);
@@ -164,7 +165,7 @@ describe("meters that are always on by design", () => {
 
   it("keep the management review's daytime finding calm too", () => {
     const review = buildManagementReview(estate(ESTATE, ALWAYS_ON), null, "2026-09-22T10:00:00Z");
-    expect(review.summary.findings).toContain("The lights ran at night as planned: only **2%** of the energy was used in the daytime.");
+    expect(review.summary.findings).toContain("No lights were left on in the daytime: only **2%** of the energy was used while the lights should be off.");
     expect(review.savings.rows.map(row => row.title).join(" ")).not.toContain("Emergency lights");
     // The review lists the same lights on in the daytime as the full report.
     expect(review.daytime!.items).toEqual(["Corridor lights: on 6–7 pm on 14 days, 8.4 kWh", "Driveway lamp: on 7–9 am on 3 days, 3.0 kWh"]);
