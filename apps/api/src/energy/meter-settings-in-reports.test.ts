@@ -95,8 +95,9 @@ it("a meter ticked always on and a number of lights, saved in Facility and publi
     expect(data.lightCounts).toEqual([{ id: CORRIDOR, name: "Block A corridor lights", count: 12 }]);
 
     const report = buildSiteReport(data, null, "2026-11-09T01:00:00Z");
-    // The emergency lights run all day, yet the lights ran at night as planned: none of it is daytime use.
+    // The emergency lights run all day, yet no lights were left on in the daytime: none of it is daytime use.
     expect(report.headlineTopic).toBe("night");
+    expect(report.headline).toBe("No lights left on in the daytime: almost no electricity (less than 1%) was used between 7 am and 7 pm, when the lights should be off.");
     expect(report.daytime!.items).toEqual([]);
     expect(report.daytime!.alwaysOn).toBe("Always on by design, so left out of daytime use: Block A emergency lights.");
     expect(report.keyFigures[3]!.value).toBe("0.0%");

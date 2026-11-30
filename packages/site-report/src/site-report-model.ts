@@ -25,7 +25,7 @@ type T = Translate<SiteReportModelKey>;
 const modelText = (locale: EnergyIqLocale, oneDay = false) => forOneDay(translatorFor(siteReportModelMessages, locale), siteReportModelMessages, oneDay);
 /** The same wording, using the "lights." variant of a sentence when the hours are lights-on hours. */
 const hoursText = (locale: EnergyIqLocale, meaning: HoursMeaning, oneDay = false) => forHoursMeaning(modelText(locale, oneDay), siteReportModelMessages, meaning);
-/** For lights-on hours, a daytime share at or above this is worth a warning headline; below it the lights ran as planned. */
+/** For lights-on hours, a daytime share at or above this is worth a warning headline; below it no lights were left on. */
 export const DAYTIME_NOTABLE_SHARE = 0.1;
 
 // ---------- formatting ----------
@@ -170,7 +170,7 @@ export type ReportPerLight = { heading: string; intro: string; note: string; row
 export type ReportNoUse = { heading: string; items: string[]; note: string };
 /**
  * What the Overview headline is about, the same in every language (the headline itself is translated). Lights-on
- * sites use "daytime" (notable use while the lights should be off) or "night" (the lights ran as planned).
+ * sites use "daytime" (notable use while the lights should be off) or "night" (no lights left on in the daytime).
  */
 export type HeadlineTopic = "always-on" | "after-hours" | "working-hours" | "daytime" | "night";
 /** Which lights were on in the daytime, and when; see SiteReport.daytime. */
@@ -424,6 +424,10 @@ export function buildSiteReport(data: AnalysisData, referenceInput: ProjectSpati
   // would look as if it ran in the daytime): it is not worked out, and the lede and headline say nothing about it.
   const closedShare = partDay ? null : daytime ? daytime.share : buckets.total > 0 ? buckets.closedKwh / buckets.total : null;
   const daytimeNotable = lighting && closedShare != null && closedShare >= DAYTIME_NOTABLE_SHARE;
+  // When the lights ran as they should, the sentence names the share and the daytime hours ("only 1% … between 7 am and
+  // 7 pm"), so a new reader sees what was checked; a share that rounds to 0% reads "almost no electricity (less than 1%)".
+  const nightFigures = closedShare == null ? null : { pct: pctText(closedShare), between: hourBetween(openRange.to, openRange.from, locale) };
+  const nightNone = closedShare != null && closedShare < 0.005;
 
   // Circuits, largest first
   const weekdayDates = days.filter(day => day.dayType === "weekday").map(day => day.date);
@@ -527,7 +531,7 @@ export function buildSiteReport(data: AnalysisData, referenceInput: ProjectSpati
   const lede = noReadings ? noneLede : paragraph([
     t(circuitCount === 1 ? "lede.drew.one" : "lede.drew.other", { days: dates.length, site, kwh: kwhText(totalKwh), count: circuitCount }),
     // Lights-on hours: night use is the point, so only notable daytime use is a finding.
-    lighting ? closedShare == null ? "" : daytimeNotable ? t("lights.lede.daytime", { pct: pctText(closedShare) }) : t("lights.lede.night")
+    lighting ? closedShare == null ? "" : daytimeNotable ? t("lights.lede.daytime", { pct: pctText(closedShare) }) : t(nightNone ? "lights.lede.nightNone" : "lights.lede.night", nightFigures!)
       : baseKw != null && cutShare != null && cutShare >= 0.5 ? t("lede.idles", { kw: kwText(baseKw), day: kwhText(baseKw * 24) })
       : closedShare == null ? ""
       : closedShare >= 0.4 ? t("lede.closed", { pct: pctText(closedShare), site })
@@ -717,7 +721,7 @@ export function buildSiteReport(data: AnalysisData, referenceInput: ProjectSpati
     // A day with readings missing, or none at all, says only that: nothing is read into part of a day.
     headline: noReadings || partDay ? `${title.before}${title.emphasis}`
       : headlineTopic === "daytime" ? t(rate != null ? "lights.head.daytimeCost" : "lights.head.daytime", { pct: pctText(closedShare!), cost: rate != null ? money(closedKwh * rate * 30 / Math.max(dates.length, 1)) : "" })
-      : headlineTopic === "night" ? t("lights.head.night")
+      : headlineTopic === "night" ? nightFigures ? t(nightNone ? "lights.head.nightNone" : "lights.head.night", nightFigures) : `${title.before}${title.emphasis}`
       : headlineTopic === "always-on" ? t("head.alwaysOn", { base: money(cutMonthCost), month: money(monthCost) })
       : headlineTopic === "after-hours" ? t(rate != null ? "head.closedCost" : "head.closed", { pct: pctText(closedShare!), cost: rate != null ? money(buckets.closedKwh * rate * 30 / Math.max(dates.length, 1)) : "" })
       : t("head.working"),
@@ -762,7 +766,7 @@ function openingLabelText(hours: Record<string, Array<{ from: string; to: string
   return range ? hoursRangeLabel(range, locale) : "";
 }
 
-/** Lights-on hours: a warning about daytime use when it is notable, else that the lights ran at night as planned. */
+/** Lights-on hours: a warning about daytime use when it is notable, else that no lights were left on in the daytime. */
 function lightsHeadline(closedShare: number | null, daytimeNotable: boolean, lt: T): SiteReport["title"] {
   return daytimeNotable && closedShare != null
     ? { before: lt("lights.title.daytime", { pct: pctText(closedShare) }), emphasis: lt("lights.title.daytimeEmphasis") }

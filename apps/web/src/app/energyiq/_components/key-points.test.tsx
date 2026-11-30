@@ -3,7 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { configApi } from "../../../lib/config-api";
-import { KeyPoints } from "./key-points";
+import { afterTitle, KeyPoints } from "./key-points";
 import { buildSiteReport } from "@datafoundry/site-report";
 import { DATA } from "./standout-days.test-fixture";
 // The fixed report loads its own readings; here it only has to feed the heading, the plain names and the dates.
@@ -135,7 +135,7 @@ it("keeps the report's headline for a site without groups, though its report has
  } finally {site.report=fixed;await act(async()=>root.unmount());host.remove();request.mockRestore();vi.unstubAllGlobals();}
 });
 
-it("lists the lights that were on in the daytime under a daytime warning, and nothing extra when the lights ran as planned", async () => {
+it("lists the lights that were on in the daytime under a daytime warning, and nothing extra when no lights were left on", async () => {
  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);vi.stubGlobal("React",React);
  const report = site.report as typeof site.report & { headlineTopic?: string; daytime?: { heading: string; items: string[]; more: string | null; none: string | null; alwaysOn: string | null; rule: string } };
  report.daytime = { heading: "On in the daytime", items: ["Corridor lights: on 6–7 pm on 14 days, 8.4 kWh", "Driveway lamp: on 7–9 am on 3 days, 3.0 kWh"], more: "and 2 more", none: null, alwaysOn: "Always on by design, so left out of daytime use: Emergency lights.", rule: "" };
@@ -212,4 +212,14 @@ it("leaves the points to check without a feedback button for a reader who may no
  try {await act(async()=>root.render(<KeyPoints projectId="p"/>));
  expect(host.querySelector("[data-check-feedback]")).toBeNull();
  } finally {await act(async()=>root.unmount());host.remove();request.mockRestore();vi.unstubAllGlobals();}
+});
+
+// Under "No lights left on in the daytime" a new reader sees what was checked: the daytime share and its hours.
+it("keeps the daytime share and hours under the lights title, in every language", () => {
+ expect(afterTitle("No lights left on in the daytime: only 1% of the electricity was used between 7 am and 7 pm, when the lights should be off.", "No lights left on in the daytime"))
+  .toBe("Only 1% of the electricity was used between 7 am and 7 pm, when the lights should be off.");
+ expect(afterTitle("白天没有灯忘记关：上午7点到晚上7点之间只用了 1% 的电，这段时间灯本应关着。", "白天没有灯忘记关"))
+  .toBe("上午7点到晚上7点之间只用了 1% 的电，这段时间灯本应关着。");
+ expect(afterTitle("Tiada lampu dibiarkan menyala pada waktu siang: hanya 1% elektrik digunakan antara 7 pagi dan 7 malam, ketika lampu sepatutnya dimatikan.", "Tiada lampu dibiarkan menyala pada waktu siang"))
+  .toBe("Hanya 1% elektrik digunakan antara 7 pagi dan 7 malam, ketika lampu sepatutnya dimatikan.");
 });

@@ -154,7 +154,7 @@ describe("management review: sections", () => {
 describe("management review: what the hours mean", () => {
   it("speaks of lights-on hours and daytime use for night lighting", () => {
     const review = buildManagementReview(site(LIGHTING, { meaning: "lights_on" }), null, GENERATED);
-    expect(review.summary.findings).toContain("The lights ran at night as planned: only **7%** of the energy was used in the daytime.");
+    expect(review.summary.findings).toContain("No lights were left on in the daytime: only **7%** of the energy was used while the lights should be off.");
     expect(review.profile!.intro).toContain("Lights come on at about **7 pm** and go off at about **7 am**.");
     expect(review.profile!.intro).toContain("of an average day's use is inside the lights-on hours (7 pm – 7 am).");
     // One line per group: the blocks' like parts added together, and the common area on its own.
@@ -447,8 +447,8 @@ describe("a daily report", () => {
   });
 
   it("works out no daytime share from part of a day, where the missing evening would make night use look like daytime use", () => {
-    // The whole day: the lights ran at night as planned.
-    expect(buildManagementReview(oneDay(LIT, DAY), null, GENERATED).summary.findings).toContain("The lights ran at night as planned: only **7%** of the energy was used in the daytime.");
+    // The whole day: no lights were left on in the daytime.
+    expect(buildManagementReview(oneDay(LIT, DAY), null, GENERATED).summary.findings).toContain("No lights were left on in the daytime: only **7%** of the energy was used while the lights should be off.");
     expect(buildSiteReport(oneDay(LIT, DAY), null, GENERATED).keyFigures[3]!.value).toBe("7.0%");
     // Readings stop at 18:00. By the hours that arrived, 11% would look like daytime use: over the warning line.
     const data = oneDay(LIT, DAY, { until: 18 });
