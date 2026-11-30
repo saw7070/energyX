@@ -1,4 +1,4 @@
-import { LocalDataGateway, readEnergyFactProjectState } from "@datafoundry/data-gateway";
+import { LocalDataGateway, readEnergyFactProjectAudit, readEnergyFactProjectState } from "@datafoundry/data-gateway";
 import { LocalFileAssetService } from "@datafoundry/files";
 import { createMetadataStore } from "@datafoundry/metadata";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -15,7 +15,6 @@ import {
   resolveNextTuyaSyncDelay,
   TUYA_SYNC_HOURLY_RETRIES,
 } from "./energy-tuya-scheduler.js";
-import { getDuckDbDatabase } from "../../../../packages/data-gateway/src/duckdb-database-cache.js";
 import { oldestRetainedTuyaReadingMs } from "./energy-tuya-sync-runner.js";
 import { resolveEnergyTuyaProjectConnector } from "./energy-tuya-connector.js";
 import {
@@ -352,18 +351,9 @@ describe("Tuya daily scheduler", () => {
         initialLookbackMs: 24 * HOUR,
         now: () => nowMs,
       });
-      const estimatedIntervals = async (): Promise<number> => {
-        const connection = (await getDuckDbDatabase(fixture.databasePath)).connect();
-        try {
-          const rows = await new Promise<Array<{ n: unknown }>>((resolve, reject) => connection.all(
-            `SELECT COUNT(*) AS n FROM energy_interval_facts WHERE project_id = '${TUYA_OFFICE_PROJECT_ID}' AND quality_status = 'gap'`,
-            (error, result) => error ? reject(error) : resolve(result as Array<{ n: unknown }>),
-          ));
-          return Number(rows[0]!.n);
-        } finally {
-          await new Promise<void>((resolve) => connection.close(() => resolve()));
-        }
-      };
+      // Estimated 15-minute intervals (energy sent late after an outage), as the published facts count them.
+      const estimatedIntervals = async (): Promise<number> =>
+        (await readEnergyFactProjectAudit({ databasePath: fixture.databasePath, projectId: TUYA_OFFICE_PROJECT_ID })).cadenceGapIntervalCount;
 
       await expect(scheduler.runIfDue()).resolves.toBe("succeeded");
       expect(await estimatedIntervals()).toBeGreaterThan(0);
