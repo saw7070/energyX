@@ -1,5 +1,4 @@
 "use client";
-import Link from "next/link";
 import { useEffect, useState } from "react";
 import { configApi, type EnergyOperatingCalendarEntryDto } from "../../../lib/config-api";
 import { deviceStatistics, periodDates, type HourCell } from "./device-statistics";
@@ -9,7 +8,10 @@ import { useEnergyIqLocale, useMessages } from "./energyiq-locale";
 import { intlLocale } from "./energyiq-messages";
 import { withCurrency } from "./money";
 
-/** One line on Overview: what next month should use, with a link to the full estimate on Analysis. */
+/**
+ * One line on Overview: what next month should use and cost, as a plain fact. It has no link of its own: the page has
+ * one action, "See the full analysis", and the forecast in detail is part of Analysis.
+ */
 export function ForecastLine({ projectId, className }: { projectId: string; className?: string }) {
   const t = useMessages(forecastMessages);
   const { locale } = useEnergyIqLocale();
@@ -39,8 +41,8 @@ export function ForecastLine({ projectId, className }: { projectId: string; clas
     return () => { cancelled = true; };
   }, [projectId]);
   if (!forecast) return null;
-  const month = new Intl.DateTimeFormat(intlLocale(locale), { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(`${forecast.month.from}T00:00:00Z`));
+  const month = new Intl.DateTimeFormat(intlLocale(locale), { month: "long", timeZone: "UTC" }).format(new Date(`${forecast.month.from}T00:00:00Z`));
   const number = (value: number) => Math.round(value).toLocaleString(intlLocale(locale));
   const cost = forecast.cost ? t("takeawayCost", { cost: withCurrency(forecast.cost.currency, number(forecast.cost.mid)) }) : "";
-  return <p className={className}>{t("takeaway", { month, kwh: number(forecast.kwh.mid), cost })} <Link href={`/energyiq/analysis?${new URLSearchParams({ projectId, section: "story-ahead" })}`}>{t("seeAhead")} →</Link></p>;
+  return <p className={className}>{t("line", { month, kwh: number(forecast.kwh.mid), cost })}</p>;
 }
