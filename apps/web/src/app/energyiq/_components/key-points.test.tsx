@@ -3,7 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { configApi } from "../../../lib/config-api";
-import { afterTitle, KeyPoints } from "./key-points";
+import { afterTitle, DaytimeBars, KeyPoints } from "./key-points";
 import { buildSiteReport } from "@datafoundry/site-report";
 import { DATA } from "./standout-days.test-fixture";
 // The fixed report loads its own readings; here it only has to feed the heading, the plain names and the dates.
@@ -135,10 +135,10 @@ it("keeps the report's headline for a site without groups, though its report has
  } finally {site.report=fixed;await act(async()=>root.unmount());host.remove();request.mockRestore();vi.unstubAllGlobals();}
 });
 
-it("lists the lights that were on in the daytime under a daytime warning, and nothing extra when no lights were left on", async () => {
+it("lists the lights that were on in the daytime under a daytime warning, and where the small share came from when no lights were left on", async () => {
  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);vi.stubGlobal("React",React);
- const report = site.report as typeof site.report & { headlineTopic?: string; daytime?: { heading: string; items: string[]; more: string | null; none: string | null; alwaysOn: string | null; rule: string } };
- report.daytime = { heading: "On in the daytime", items: ["Corridor lights: on 6–7 pm on 14 days, 8.4 kWh", "Driveway lamp: on 7–9 am on 3 days, 3.0 kWh"], more: "and 2 more", none: null, alwaysOn: "Always on by design, so left out of daytime use: Emergency lights.", rule: "" };
+ const report = site.report as typeof site.report & { headlineTopic?: string; daytime?: { heading: string; cameFrom: string; items: string[]; more: string | null; none: string | null; alwaysOn: string | null; rule: string } };
+ report.daytime = { heading: "On in the daytime", cameFrom: "Where that 1% came from", items: ["Corridor lights: on 6–7 pm on 14 days, 8.4 kWh", "Driveway lamp: on 7–9 am on 3 days, 3.0 kWh"], more: "and 2 more", none: null, alwaysOn: "Always on by design, so left out of daytime use: Emergency lights.", rule: "" };
  const request=vi.spyOn(configApi,"reportActionRequest").mockResolvedValue({ publication:{reportId:"r",selection:{active:[],featuredActionIds:[]}}, metrics:{projectName:"Estate",period:{from:"2026-09-01",toExclusive:"2026-09-02"},energyKwh:0,peakKw:0,coverage:1,cost:null,outsideHoursPercent:null} });
  const host=document.createElement("div");document.body.append(host);const root=createRoot(host);
  try {
@@ -152,6 +152,9 @@ it("lists the lights that were on in the daytime under a daytime warning, and no
   const again=createRoot(host);
   await act(async()=>again.render(<KeyPoints projectId="p"/>));
   expect(host.textContent).not.toContain("On in the daytime");
+  expect(host.textContent).toContain("Where that 1% came from");
+  expect([...host.querySelectorAll("li")].map(item=>item.textContent)).toEqual(["Corridor lights: on 6–7 pm on 14 days, 8.4 kWh", "Driveway lamp: on 7–9 am on 3 days, 3.0 kWh", "and 2 more"]);
+  expect(host.textContent).toContain("Always on by design, so left out of daytime use: Emergency lights.");
   await act(async()=>again.unmount());
  } finally {delete report.daytime;delete report.headlineTopic;host.remove();request.mockRestore();vi.unstubAllGlobals();}
 });
@@ -222,4 +225,23 @@ it("keeps the daytime share and hours under the lights title, in every language"
   .toBe("上午7点到晚上7点之间只用了 1% 的电，这段时间灯本应关着。");
  expect(afterTitle("Tiada lampu dibiarkan menyala pada waktu siang: hanya 1% elektrik digunakan antara 7 pagi dan 7 malam, ketika lampu sepatutnya dimatikan.", "Tiada lampu dibiarkan menyala pada waktu siang"))
   .toBe("Hanya 1% elektrik digunakan antara 7 pagi dan 7 malam, ketika lampu sepatutnya dimatikan.");
+});
+
+// The chart under "Where that 1% came from": one scale, largest full width, the rest in grey; the text stays readable.
+it("draws the daytime lights as bars on one scale, with the rest together", async () => {
+ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);vi.stubGlobal("React",React);
+ const host=document.createElement("div");document.body.append(host);const root=createRoot(host);
+ try {
+  await act(async()=>root.render(<DaytimeBars bars={[
+   { name: "Corridor lights", when: "on 6–7 pm, 14 days", value: "8.4 kWh", kwh: 8.4, other: false },
+   { name: "Driveway lamp", when: "on 7–9 am, 3 days", value: "3.0 kWh", kwh: 3, other: false },
+   { name: "Other lights", when: "2 more lights", value: "0.6 kWh", kwh: 0.6, other: true },
+  ]}/>));
+  const rows=[...host.querySelectorAll("li")];
+  expect(rows.map(row=>row.textContent)).toEqual(["Corridor lightson 6–7 pm, 14 days8.4 kWh", "Driveway lampon 7–9 am, 3 days3.0 kWh", "Other lights2 more lights0.6 kWh"]);
+  expect(rows.map(row=>(row.querySelector("i") as HTMLElement).style.width)).toEqual(["100.0%", "35.7%", "7.1%"]);
+  expect(rows[2]!.className).not.toBe("");
+  expect(host.querySelectorAll('[aria-hidden="true"]')).toHaveLength(3);
+  await act(async()=>root.unmount());
+ } finally {host.remove();vi.unstubAllGlobals();}
 });

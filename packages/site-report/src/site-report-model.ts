@@ -18,7 +18,7 @@ import { DAY_PARTS, siteReportModelMessages, type SiteReportModelKey } from "./s
 import { idleIds as idleMeterIds, notInUseIds, silentByDesignIds, withMetersInUse } from "./meters-in-use.js";
 import { standoutReport, type StandoutReport } from "./standout-report.js";
 import { alwaysOnByDesignIds, alwaysOnByDesignKw } from "./always-on-by-design.js";
-import { allowedShare, daytimeUse, onTime, ON_TIME_MARGIN_MINUTES, type DaytimeUse } from "./daytime-use.js";
+import { allowedShare, DAYTIME_NAMED_MIN_KWH, daytimeUse, onTime, ON_TIME_MARGIN_MINUTES, type DaytimeUse } from "./daytime-use.js";
 
 type T = Translate<SiteReportModelKey>;
 /** The report's wording; `oneDay` picks the "day." variant of a sentence for a report on a single day. */
@@ -174,7 +174,18 @@ export type ReportNoUse = { heading: string; items: string[]; note: string };
  */
 export type HeadlineTopic = "always-on" | "after-hours" | "working-hours" | "daytime" | "night";
 /** Which lights were on in the daytime, and when; see SiteReport.daytime. */
-export type ReportDaytime = { heading: string; items: string[]; more: string | null; none: string | null; alwaysOn: string | null; rule: string };
+export type ReportDaytime = {
+  heading: string;
+  /** The heading over the same list when no lights were left on, naming the share it explains: "Where that 1% came from". */
+  cameFrom: string;
+  items: string[]; more: string | null; none: string | null; alwaysOn: string | null; rule: string;
+  /**
+   * The same lights as a bar chart for the Overview: the listed ones largest first, then everything else together
+   * ("Other lights"), so the bars add up to the whole daytime use. `kwh` sizes each bar; `value` is its label.
+   */
+  bars: ReportDaytimeBar[];
+};
+export type ReportDaytimeBar = { name: string; when: string; value: string; kwh: number; other: boolean };
 /** How many meters the daytime list names before counting the rest ("and 2 more"); a lone extra one is named too. */
 export const DAYTIME_LISTED = 3;
 export type SiteReport = {
@@ -1057,15 +1068,25 @@ function daytimeBlock(daytime: DaytimeUse, locale: EnergyIqLocale, oneDay = fals
   const shown = daytime.meters.slice(0, daytime.meters.length === DAYTIME_LISTED + 1 ? DAYTIME_LISTED + 1 : DAYTIME_LISTED);
   const rest = daytime.meters.length - shown.length;
   const names = daytime.alwaysOn.map(meter => meter.name);
+  const hoursOf = (meter: DaytimeUse["meters"][number]) => listText(meter.hours.map(run => hourRange(run.from, run.to, locale)), locale);
+  // What the listed lights leave of the daytime use: the lights not listed and the small amounts no light is named for.
+  const otherKwh = Math.max(0, daytime.kwh - shown.reduce((sum, meter) => sum + meter.kwh, 0));
+  const bars: ReportDaytimeBar[] = [
+    ...shown.map(meter => ({ name: meter.name, when: t(meter.days === 1 ? "daytime.when.one" : "daytime.when.other", { hours: hoursOf(meter), days: meter.days }), value: kwhText(meter.kwh), kwh: meter.kwh, other: false })),
+    ...(otherKwh >= DAYTIME_NAMED_MIN_KWH ? [{ name: t("daytime.other"), when: rest > 0 ? t(rest === 1 ? "daytime.otherMore.one" : "daytime.otherMore.other", { count: rest }) : t("daytime.otherSmall"), value: kwhText(otherKwh), kwh: otherKwh, other: true }] : []),
+  ];
   return {
     heading: t("daytime.heading"),
+    // The same share the headline names ("only 1% …"); one that rounds to 0% is "that small amount".
+    cameFrom: daytime.share != null && daytime.share >= 0.005 ? t("daytime.cameFrom", { pct: pctText(daytime.share) }) : t("daytime.cameFromSmall"),
     items: shown.map(meter => t(meter.days === 1 ? "daytime.item.one" : "daytime.item.other", {
-      name: meter.name, hours: listText(meter.hours.map(run => hourRange(run.from, run.to, locale)), locale), days: meter.days, kwh: kwhText(meter.kwh),
+      name: meter.name, hours: hoursOf(meter), days: meter.days, kwh: kwhText(meter.kwh),
     })),
     more: rest > 0 ? t("daytime.more", { count: rest }) : null,
     none: daytime.meters.length ? null : t("daytime.none"),
     alwaysOn: names.length ? t("daytime.alwaysOn", { names: listText(names, locale) }) : null,
     rule: t("daytime.rule", { minutes: ON_TIME_MARGIN_MINUTES }),
+    bars,
   };
 }
 

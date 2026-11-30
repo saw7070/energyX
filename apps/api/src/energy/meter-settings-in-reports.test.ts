@@ -99,6 +99,7 @@ it("a meter ticked always on and a number of lights, saved in Facility and publi
     expect(report.headlineTopic).toBe("night");
     expect(report.headline).toBe("No lights left on in the daytime: almost no electricity (less than 1%) was used between 7 am and 7 pm, when the lights should be off.");
     expect(report.daytime!.items).toEqual([]);
+    expect(report.daytime!.cameFrom).toBe("Where that small amount came from");
     expect(report.daytime!.alwaysOn).toBe("Always on by design, so left out of daytime use: Block A emergency lights.");
     expect(report.keyFigures[3]!.value).toBe("0.0%");
     // 0.6 kW for the 12 lights-on hours, over the 12 lights saved: 0.6 kWh per light a day.
