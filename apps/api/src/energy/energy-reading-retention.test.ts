@@ -143,10 +143,10 @@ describe("Nightly reading retention", () => {
       const databasePath = resolveEnergyFactStorePath(TUYA_OFFICE_WORKSPACE_ID);
       const oldest = () => readEnergyFactProjectOldestReading({ databasePath, projectId: TUYA_OFFICE_PROJECT_ID });
 
-      // A week of readings from 13 August.
+      // A week of readings, from an hour inside the 7 days Tuya keeps (14 August 02:30 UTC).
       await scheduler.runDue();
       const firstReading = await oldest();
-      expect(firstReading).toBe("2026-08-13T16:00:00.000Z");
+      expect(firstReading).toBe("2026-08-14T02:30:00.000Z");
 
       // Three months on, a client without a limit keeps everything.
       now = Date.parse("2026-11-17T20:30:00.000Z");
