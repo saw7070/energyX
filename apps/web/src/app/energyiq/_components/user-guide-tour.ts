@@ -36,8 +36,8 @@ export const TOUR_PAGES: TourPage[] = [
   ] },
   { id: "overview", href: "/energyiq/key-points", title: "Overview", where: "Main menu → Overview", intro: "The one thing that matters most at this site right now, in plain words, with the money it involves. A good place for a quick weekly check.", parts: [
     { title: "The headline", text: "Where a site has groups, it leads with the average day (“Uses about … a day”) and Where it goes: each top-level group's kWh a day and share; tap or click a group to see the groups inside it. The biggest finding from the latest report follows, with the energy and money involved. If you read one thing, read this." },
-    { title: "Next month", text: "What next month is likely to use and cost. See the forecast opens the detail in Analysis." },
-    { title: "See why in Analysis", text: "Opens Analysis on the same dates to show where the money goes and what to change." },
+    { title: "Next month", text: "What next month is likely to use and cost, worked out from recent readings, holidays and opening hours." },
+    { title: "See the full analysis", text: "The page's one button. Opens Analysis on the same dates: where the energy and money go, what to change, and next month's forecast in detail." },
     { title: "Live now", text: "For sites with a live connection: power in use right now and the energy used so far today, refreshed every few minutes." },
     { title: "Where the figures come from", text: "Which saved weekly or monthly report the page is based on, the dates it covers and how complete the readings were. A note appears when newer readings have arrived. Daily reports are kept in Reports." },
     { title: "The full report", text: "The whole report, with every chart and table, right on the page. Download keeps a copy." },

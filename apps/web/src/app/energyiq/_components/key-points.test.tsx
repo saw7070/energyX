@@ -48,7 +48,9 @@ it("leads with the report headline and links to the explanation in Analysis inst
  expect(host.textContent).toContain("About S$655 of the estimated S$868 monthly bill");
  // No priority cards and no Action plan link: the headline leads to the explanation in Analysis.
  expect(host.querySelector('a[href^="/energyiq/actions"]')).toBeNull();
- expect(host.querySelector('a[href^="/energyiq/analysis"]')?.textContent).toBe("See why in Analysis →");
+ expect(host.querySelector('a[href^="/energyiq/analysis"]')?.textContent).toBe("See the full analysis →");
+ // The page has one action: the forecast line is a fact, not a second link to Analysis.
+ expect(host.querySelectorAll('a[href^="/energyiq/analysis"]')).toHaveLength(1);
  expect(host.textContent).not.toContain("Check a 20:00");expect(host.textContent).not.toContain("Review action");expect(host.textContent).not.toContain("Evidence & calculation");
  expect(host.querySelector('[aria-label="Project energy overview"]')).toBeNull();
  expect(host.textContent).not.toContain("Electricity used");expect(host.textContent).not.toContain("Highest demand");
