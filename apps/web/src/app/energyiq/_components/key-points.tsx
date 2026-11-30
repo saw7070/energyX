@@ -34,9 +34,9 @@ const sameText = (left: string, right: string): boolean => {
 };
 
 /**
- * The sentence under the finding, without what the finding already says. "Lights ran at night as planned: almost all
- * the electricity was used during the lights-on hours" under "The lights run at night, as planned" keeps only "Almost
- * all the electricity was used during the lights-on hours". Null when nothing is left to add.
+ * The sentence under the finding, without what the finding already says. "No lights left on in the daytime: only 1% of
+ * the electricity was used between 7 am and 7 pm, …" under "No lights left on in the daytime" keeps only "Only 1% of
+ * the electricity was used between 7 am and 7 pm, …". Null when nothing is left to add.
  */
 export function afterTitle(headline: string, title: string): string | null {
   if (sameText(headline, title)) return null;

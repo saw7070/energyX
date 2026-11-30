@@ -166,13 +166,13 @@ describe("a site whose hours are lights-on hours", () => {
     expect(office[0]!.title).toBe("Switch off Driveway light after working hours");
   });
 
-  it("leads with a calm headline when the lights ran at night as planned", () => {
+  it("leads with a calm headline that names the daytime share and hours when no lights were left on", () => {
     const report = buildSiteReport(asPlanned, null, "2026-09-22T10:00:00Z");
     expect(report.hoursMeaning).toBe("lights_on");
     expect(report.headlineTopic).toBe("night");
-    expect(report.title).toEqual({ before: "The lights run ", emphasis: "at night, as planned" });
-    expect(report.headline).toBe("Lights ran at night as planned: almost all the electricity was used during the lights-on hours.");
-    expect(report.lede).toContain("Almost all of it was used during the lights-on hours, as planned.");
+    expect(report.title).toEqual({ before: "No lights left on ", emphasis: "in the daytime" });
+    expect(report.headline).toMatch(/^No lights left on in the daytime: (only [1-9]\d*% of the electricity|almost no electricity \(less than 1%\)) was used between 7 am and 7 pm, when the lights should be off\.$/);
+    expect(report.lede).toMatch(/(Only \*\*[1-9]\d*%\*\*|Almost none) of it( \(less than 1%\))? was used between 7 am and 7 pm, when the lights should be off\./);
     expect(report.keyFigures[3]!.label).toMatch(/^used in the daytime/);
     expect(report.screening.intro).toContain("**lights-on hours** (7 pm – 7 am)");
     expect(report.screening.intro).toContain("**daytime**");
@@ -206,7 +206,9 @@ describe("a site whose hours are lights-on hours", () => {
     // Malay is written in Latin letters too, so look for the English words of these sentences instead.
     const malay = prose(buildSiteReport(asPlanned, null, "2026-09-22T10:00:00Z", "ms")).join(" ");
     expect(malay).not.toMatch(/\b(daytime|lights-on|lights|morning|mornings|evening|evenings|night|switched|before|after|hours|used|planned|almost)\b/i);
-    expect(buildSiteReport(asPlanned, null, "2026-09-22T10:00:00Z", "zh-Hans").title).toEqual({ before: "照明", emphasis: "按计划在夜间开启" });
-    expect(buildSiteReport(asPlanned, null, "2026-09-22T10:00:00Z", "ms").headline).toMatch(/^Lampu menyala pada waktu malam seperti yang dirancang/);
+    const zh = buildSiteReport(asPlanned, null, "2026-09-22T10:00:00Z", "zh-Hans");
+    expect(zh.title).toEqual({ before: "白天", emphasis: "没有灯忘记关" });
+    expect(zh.headline).toMatch(/^白天没有灯忘记关：上午7点到晚上7点之间(只用了 [1-9]\d*% 的电|几乎没有用电（不到 1%）)，这段时间灯本应关着。$/);
+    expect(buildSiteReport(asPlanned, null, "2026-09-22T10:00:00Z", "ms").headline).toMatch(/^Tiada lampu dibiarkan menyala pada waktu siang: (hanya [1-9]\d*% elektrik|hampir tiada elektrik \(kurang daripada 1%\)) digunakan antara 7 pagi dan 7 malam, ketika lampu sepatutnya dimatikan\.$/);
   });
 });

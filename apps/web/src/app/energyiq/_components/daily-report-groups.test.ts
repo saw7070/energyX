@@ -118,7 +118,7 @@ describe("a daily report on an estate filed in groups", () => {
     expect(unticked.keyFigures[3]!.value).toBe("5.6%");
     expect(unticked.daytime!.items).toEqual(["Block A emergency lights: on 7 am – 7 pm, 1.2 kWh", "Block B emergency lights: on 7 am – 7 pm, 1.2 kWh", "Driveway lamp: on 7–9 am, 0.3 kWh"]);
     const review = buildManagementReview(day(), null, GENERATED);
-    expect(review.summary.findings).toContain("The lights ran at night as planned: only **1%** of the energy was used in the daytime.");
+    expect(review.summary.findings).toContain("No lights were left on in the daytime: only **1%** of the energy was used while the lights should be off.");
     expect(review.daytime!.items).toEqual(["Driveway lamp: on 7–9 am, 0.3 kWh"]);
   });
 
