@@ -81,3 +81,17 @@ The meter then:
 
 The real fix on site is to power the meter from an unswitched supply, so it stays online all day.
 
+
+## The daily update and readings sent late
+
+Every site connected to Tuya (the server-configured site, sites connected in the app, and every new site) updates
+once a day at its own hour, 02:00 Singapore time by default. A normal night is one pass that asks Tuya again for the
+last week, as far as Tuya keeps readings (7 days, starting an hour inside the limit so the request is never refused).
+A meter that was offline usually sends only its new running total when it is back, and the energy is spread over the
+outage as an estimate (paler, striped bars). Some meters or gateways also upload the readings they stored meanwhile,
+dated when they were taken, sometimes days later; the weekly reach picks those up and they replace the estimate.
+
+A first sync, or a backlog of more than about a day (after an outage of the server or the Tuya account), still goes in
+capped catch-up passes from where the last sync stopped (`resolveScheduledTuyaSyncWindow`, `TUYA_NIGHTLY_REREAD_MS`
+and `extendTuyaSyncWindowForLateReadings` in `energy-tuya-sync-runner.ts`; the decision is in `energy-tuya-scheduler.ts`).
+A failed night is tried again on each of the next three hours.

@@ -15,6 +15,7 @@ import {
   resolveNextTuyaSyncDelay,
   TUYA_SYNC_HOURLY_RETRIES,
 } from "./energy-tuya-scheduler.js";
+import { getDuckDbDatabase } from "../../../../packages/data-gateway/src/duckdb-database-cache.js";
 import { oldestRetainedTuyaReadingMs } from "./energy-tuya-sync-runner.js";
 import { resolveEnergyTuyaProjectConnector } from "./energy-tuya-connector.js";
 import {
@@ -301,6 +302,85 @@ describe("Tuya daily scheduler", () => {
     }
     // About six capped catch-up passes, each publishing a Snapshot: slower than most tests on a busy machine.
   }, 30_000);
+
+  it("asks again for the last week every normal night, so readings a meter uploads late replace the estimate", async () => {
+    const fixture = schedulerFixture("late-readings");
+    try {
+      const HOUR = 3_600_000;
+      // Meter 1 was offline from 06:00 to 12:00 (UTC) on 20 August. At first Tuya has only its running total from
+      // before and after; a day later the meter has uploaded the hourly readings it stored meanwhile.
+      const outageStart = Date.parse("2026-08-20T06:00:00.000Z");
+      const outageEnd = Date.parse("2026-08-20T12:00:00.000Z");
+      let uploadedLate = false;
+      let nowMs = Date.parse("2026-08-21T03:00:00.000Z");
+      const windows: Array<{ startTime: number; endTime: number }> = [];
+      const hourlyArtifact = (startTime: number, endTime: number): TuyaReportLogArtifact => ({
+        ...schedulerArtifact(startTime, endTime),
+        devices: TUYA_OFFICE_EXAMPLE_DEVICE_BINDINGS.map((binding, index) => {
+          const logs: Array<{ code: "total_forward_energy"; eventTime: number; value: number }> = [];
+          for (let time = Math.ceil(startTime / HOUR) * HOUR; time <= endTime; time += HOUR) {
+            if (index === 0 && !uploadedLate && time > outageStart && time < outageEnd) continue;
+            // 1 kWh an hour on every meter (scale 2).
+            logs.push({ code: "total_forward_energy", eventTime: time, value: 100_000 * (index + 1) + Math.round((time - Date.parse("2026-08-01T00:00:00.000Z")) / HOUR) * 100 });
+          }
+          return {
+            sourceLabel: binding.sourceLabel,
+            properties: { totalForwardEnergy: { code: "total_forward_energy", scale: 2, unit: "kw.h" } },
+            logs,
+          };
+        }),
+      });
+      const scheduler = createEnergyTuyaDailyScheduler({
+        enabled: true,
+        localHour: 2,
+        actorUserId: "dev-user",
+        context: fixture.context,
+        resolveConnector: () => fixture.connector,
+        syncTuyaEnergyReadings: async (input) => {
+          windows.push({ startTime: input.startTime, endTime: input.endTime });
+          return hourlyArtifact(input.startTime, input.endTime);
+        },
+        afterMaterialization: async ({ snapshot }, beforePublish) => {
+          await beforePublish({
+            persistentDirectory: fixture.root,
+            pointerKey: `current:${TUYA_OFFICE_PROJECT_ID}`,
+            previousProjectionKey: null,
+            candidateProjectionKey: `overview:${snapshot.id}`,
+          });
+          return { projectionRef: `overview:${snapshot.id}` };
+        },
+        initialLookbackMs: 24 * HOUR,
+        now: () => nowMs,
+      });
+      const estimatedIntervals = async (): Promise<number> => {
+        const connection = (await getDuckDbDatabase(fixture.databasePath)).connect();
+        try {
+          const rows = await new Promise<Array<{ n: unknown }>>((resolve, reject) => connection.all(
+            `SELECT COUNT(*) AS n FROM energy_interval_facts WHERE project_id = '${TUYA_OFFICE_PROJECT_ID}' AND quality_status = 'gap'`,
+            (error, result) => error ? reject(error) : resolve(result as Array<{ n: unknown }>),
+          ));
+          return Number(rows[0]!.n);
+        } finally {
+          await new Promise<void>((resolve) => connection.close(() => resolve()));
+        }
+      };
+
+      await expect(scheduler.runIfDue()).resolves.toBe("succeeded");
+      expect(await estimatedIntervals()).toBeGreaterThan(0);
+
+      // The next night (02:30 in Singapore): one pass that reaches back as far as Tuya keeps readings.
+      uploadedLate = true;
+      nowMs = Date.parse("2026-08-21T18:30:00.000Z");
+      windows.length = 0;
+      await expect(scheduler.runIfDue()).resolves.toBe("succeeded");
+      expect(windows).toEqual([{ startTime: oldestRetainedTuyaReadingMs(nowMs, {}), endTime: Date.parse("2026-08-21T18:00:00.000Z") }]);
+      expect(await estimatedIntervals()).toBe(0);
+      expect(fixture.metadata.energyIq.sourceSync.findState({ project_id: TUYA_OFFICE_PROJECT_ID, source_kind: "tuya" })!.watermark_ms)
+        .toBe(Date.parse("2026-08-21T18:00:00.000Z"));
+    } finally {
+      fixture.cleanup();
+    }
+  }, 60_000);
 
   it("abandons a run that outlives its deadline instead of holding the source lock", async () => {
     const fixture = schedulerFixture("run-deadline");

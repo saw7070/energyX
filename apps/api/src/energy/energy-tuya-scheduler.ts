@@ -3,6 +3,7 @@ import { logger } from "../observability/logger.js";
 import type { ConfigApiContext } from "../routes/types.js";
 import {
   createEnergyTuyaSyncRunner,
+  extendTuyaSyncWindowForLateReadings,
   oldestRetainedTuyaReadingMs,
   resolveScheduledTuyaSyncWindow,
   sourceSyncErrorCode,
@@ -99,6 +100,8 @@ export const createEnergyTuyaDailyScheduler = (input: {
   job?: BackgroundJob;
   /** The oldest reading Tuya still holds at a given moment; defaults to its 7-day report-log retention. */
   oldestRetainedMs?: (nowMs: number) => number;
+  /** How far back a normal night asks again for readings sent late; defaults to a week (TUYA_NIGHTLY_REREAD_MS). */
+  rereadMs?: number;
 }): EnergyTuyaScheduler => {
   const now = input.now ?? Date.now;
   const job = input.job ?? defineBackgroundJob("tuya-sync", { staleAfterMs: STALE_AFTER_MS });
@@ -154,18 +157,28 @@ export const createEnergyTuyaDailyScheduler = (input: {
               resuming_from: new Date(earliestStartMs).toISOString(),
             });
           }
-          // A night that is up to date keeps the daily overlap: the same window shape that has always worked.
-          // Only a backlog switches to the narrower catch-up pass, which is what has to fit in memory.
+          // A normal night (no more than about a day of new readings since the last sync) is one pass that reaches
+          // back over the last week, as far as Tuya keeps readings, so readings a meter uploaded late after an outage
+          // replace the estimate; a week of one site's readings is small. A first sync or a backlog of days instead
+          // goes in capped catch-up passes from where the last one stopped, which is what has to fit in memory.
           const nightly = resolveScheduledTuyaSyncWindow({ nowMs: now(), earliestStartMs, ...watermark });
-          const window = nightly && nightly.endTime - nightly.startTime > maxWindowMs
-            ? resolveScheduledTuyaSyncWindow({
-              nowMs: now(),
-              maxWindowMs,
-              overlapMs: catchUpOverlapMs,
-              earliestStartMs,
-              ...watermark,
-            })
-            : nightly;
+          const newReadingsMs = nightly && state?.watermark_ms !== undefined
+            ? nightly.endTime - Math.max(state.watermark_ms, earliestStartMs)
+            : undefined;
+          const normalNight = completed === 0 && newReadingsMs !== undefined && newReadingsMs <= maxWindowMs;
+          const window = !nightly
+            ? undefined
+            : normalNight
+              ? extendTuyaSyncWindowForLateReadings(nightly, earliestStartMs, input.rereadMs)
+              : nightly.endTime - nightly.startTime > maxWindowMs
+                ? resolveScheduledTuyaSyncWindow({
+                  nowMs: now(),
+                  maxWindowMs,
+                  overlapMs: catchUpOverlapMs,
+                  earliestStartMs,
+                  ...watermark,
+                })
+                : nightly;
           if (!window) {
             if (afterPublicationError === undefined) job.succeeded(connector.projectId);
             else job.failed(afterPublicationError, connector.projectId);

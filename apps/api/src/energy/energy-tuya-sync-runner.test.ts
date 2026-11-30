@@ -23,8 +23,11 @@ import {
 import { resolveProjectOverviewReleaseId } from "./project-analysis-resolver.js";
 import {
   createEnergyTuyaSyncRunner,
+  extendTuyaSyncWindowForLateReadings,
+  oldestRetainedTuyaReadingMs,
   persistTuyaImportArtifact,
   resolveLatestCompleteSingaporeDayEnd,
+  TUYA_NIGHTLY_REREAD_MS,
   resolveScheduledTuyaSyncWindow,
   runOneSyncPassAtATime,
   sourceSyncErrorCode,
@@ -308,6 +311,26 @@ describe("Energy Tuya sync runner", () => {
       .toEqual({ startTime: completeDayEnd - 86400000, endTime: completeDayEnd + 7200000 });
     expect(() => resolveScheduledTuyaSyncWindow({ nowMs: now, maxWindowMs: 0 }))
       .toThrow("ENERGYIQ_SOURCE_SYNC_WINDOW_INVALID");
+  });
+
+  it("reaches back a week on a normal night for readings sent late, staying an hour inside what Tuya keeps", () => {
+    // 02:30 in Singapore.
+    const now = Date.parse("2026-08-20T18:30:00.000Z");
+    const day = 86_400_000;
+    const oldest = oldestRetainedTuyaReadingMs(now, {});
+    expect(oldest).toBe(now - 7 * day + 3_600_000);
+    expect(oldestRetainedTuyaReadingMs(now, { ENERGYX_TUYA_LOG_RETENTION_DAYS: "30" })).toBe(now - 30 * day + 3_600_000);
+    const nightly = resolveScheduledTuyaSyncWindow({ nowMs: now, watermarkMs: Date.parse("2026-08-19T18:00:00.000Z"), earliestStartMs: oldest })!;
+    // The night itself asks for the day before as well; the late-readings reach goes back to the oldest reading kept.
+    const reread = extendTuyaSyncWindowForLateReadings(nightly, oldest);
+    expect(reread).toEqual({ startTime: oldest, endTime: nightly.endTime });
+    expect(reread.endTime - reread.startTime).toBeLessThanOrEqual(TUYA_NIGHTLY_REREAD_MS);
+    // An account that keeps a year of logs still asks for one week only.
+    const yearOldest = oldestRetainedTuyaReadingMs(now, { ENERGYX_TUYA_LOG_RETENTION_DAYS: "365" });
+    expect(extendTuyaSyncWindowForLateReadings(nightly, yearOldest)).toEqual({ startTime: nightly.endTime - TUYA_NIGHTLY_REREAD_MS, endTime: nightly.endTime });
+    // Never later than the night's own start.
+    const wide = { startTime: now - 9 * day, endTime: now };
+    expect(extendTuyaSyncWindowForLateReadings(wide, oldest).startTime).toBe(wide.startTime);
   });
 
   it("accepts an exact duplicate after Snapshot and Overview commit before source-run completion", async () => {

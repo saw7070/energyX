@@ -67,9 +67,9 @@ describe("Live connection daily updates", () => {
       expect(calls.length).toBeGreaterThan(0);
       expect(calls[0]!.credentials).toEqual({ accessId: "abcd1234efgh5678ijkl", accessSecret: "secretsecretsecretsecret12345678" });
       expect(calls[0]!.devices).toHaveLength(rows.length);
-      // A first sync starts a week back rather than at the start of the month.
+      // A first sync starts a week back rather than at the start of the month, an hour inside what Tuya keeps.
       const latestCompleteDayEnd = Date.parse("2026-08-20T16:00:00.000Z");
-      expect(calls[0]!.startTime).toBe(latestCompleteDayEnd - 7 * 24 * HOUR_MS);
+      expect(calls[0]!.startTime).toBe(now - 7 * 24 * HOUR_MS + HOUR_MS);
       for (const call of calls) expect(call.endTime - call.startTime).toBeLessThanOrEqual(28 * HOUR_MS);
       const state = metadata.energyIq.sourceSync.findState({ project_id: TUYA_OFFICE_PROJECT_ID, source_kind: "tuya" });
       expect(state?.watermark_ms).toBe(latestCompleteDayEnd + 2 * HOUR_MS);

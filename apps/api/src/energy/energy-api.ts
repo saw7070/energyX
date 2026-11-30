@@ -95,6 +95,7 @@ import {
 import {
   createEnergyTuyaSyncRunner,
   resolveLatestCompleteSingaporeDayEnd,
+  extendTuyaSyncWindowForLateReadings,
   oldestRetainedTuyaReadingMs,
   resolveScheduledTuyaSyncWindow,
 } from "./energy-tuya-sync-runner.js";
@@ -1658,11 +1659,7 @@ export const handleEnergyApiRequest = async (
             startTime: requireTuyaEpochMilliseconds(body.startTime, "ENERGYIQ_TUYA_START_TIME_REQUIRED"),
             endTime: requireTuyaEpochMilliseconds(body.endTime, "ENERGYIQ_TUYA_END_TIME_REQUIRED"),
           }
-          : resolveScheduledTuyaSyncWindow({
-            nowMs: Date.now(),
-            earliestStartMs: oldestRetainedTuyaReadingMs(Date.now()),
-            ...(state?.watermark_ms === undefined ? {} : { watermarkMs: state.watermark_ms }),
-          });
+          : manualTuyaSyncWindow(state?.watermark_ms);
         if (!window) {
           return {
             status: 200,
@@ -5948,4 +5945,16 @@ const createReadingsImportBatch = async (
     created_by: user.id,
   });
   return { batch, duplicate: false };
+};
+
+/** The window of an on-demand Tuya fetch without explicit times: the scheduled window, reaching back a week like a normal night. */
+const manualTuyaSyncWindow = (watermarkMs: number | undefined) => {
+  const nowMs = Date.now();
+  const earliestStartMs = oldestRetainedTuyaReadingMs(nowMs);
+  const window = resolveScheduledTuyaSyncWindow({
+    nowMs,
+    earliestStartMs,
+    ...(watermarkMs === undefined ? {} : { watermarkMs }),
+  });
+  return window && watermarkMs !== undefined ? extendTuyaSyncWindowForLateReadings(window, earliestStartMs) : window;
 };

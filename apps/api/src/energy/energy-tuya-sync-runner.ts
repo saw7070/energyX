@@ -134,11 +134,35 @@ export const tuyaLogRetentionMs = (env: Record<string, string | undefined> = pro
 };
 
 /**
- * The oldest start worth asking Tuya for now: the start of the Singapore day a retention period back, the same reach
- * a site's first sync has always used.
+ * How far inside Tuya's retention a request starts. Tuya counts its week back from the moment it is asked, and every
+ * normal night now reaches for the oldest readings it holds, so a start exactly on the limit would risk being refused
+ * (and fail the whole night) for an hour of readings that are about to be deleted anyway.
  */
-export const oldestRetainedTuyaReadingMs = (nowMs: number, env?: Record<string, string | undefined>): number =>
-  resolveLatestCompleteSingaporeDayEnd(nowMs) - tuyaLogRetentionMs(env);
+const TUYA_RETENTION_MARGIN_MS = 60 * 60_000;
+
+/** The oldest start worth asking Tuya for now: a retention period back, an hour inside it. */
+export const oldestRetainedTuyaReadingMs = (nowMs: number, env?: Record<string, string | undefined>): number => {
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error("ENERGYIQ_SOURCE_SYNC_NOW_INVALID");
+  return nowMs - tuyaLogRetentionMs(env) + TUYA_RETENTION_MARGIN_MS;
+};
+
+/**
+ * How far back a normal night asks again. A meter that was offline usually sends only its new running total when it
+ * is back, and the energy is spread over the outage as an estimate; some meters (or their gateway) also upload the
+ * readings they stored meanwhile, dated when they were taken, and that can happen days later. Asking again for the
+ * last week, as far as Tuya keeps readings, lets those late readings replace the estimate.
+ */
+export const TUYA_NIGHTLY_REREAD_MS = 7 * DAY_MS;
+
+/** A normal night's window, reaching back for late readings: at most `rereadMs`, never before `earliestStartMs`. */
+export const extendTuyaSyncWindowForLateReadings = (
+  window: EnergyTuyaSyncWindow,
+  earliestStartMs: number,
+  rereadMs: number = TUYA_NIGHTLY_REREAD_MS,
+): EnergyTuyaSyncWindow => ({
+  startTime: Math.min(window.startTime, Math.max(earliestStartMs, window.endTime - rereadMs)),
+  endTime: window.endTime,
+});
 
 export const resolveScheduledTuyaSyncWindow = (input: {
   nowMs: number;
