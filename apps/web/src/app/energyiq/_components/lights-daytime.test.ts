@@ -186,10 +186,17 @@ describe("which lights were on in the daytime, and when", () => {
     // The playground is on time (within 20 minutes); the pavilion runs only at night; emergency lighting is left out.
     expect(report.daytime).toEqual({
       heading: "On in the daytime",
+      // When no lights were left on, the Overview heads the same list with the share the headline names.
+      cameFrom: "Where that 2% came from",
       items: ["Corridor lights: on 6–7 pm on 14 days, 8.4 kWh", "Driveway lamp: on 7–9 am on 3 days, 3.0 kWh"],
       more: null, none: null,
       alwaysOn: "Always on by design, so left out of daytime use: Emergency lights.",
       rule: "A light that comes on or goes off within 20 minutes of the lights-on hours counts as on time.",
+      // The Overview's chart: the same lights, largest first; nothing is left over, so there is no "Other lights" bar.
+      bars: [
+        { name: "Corridor lights", when: "on 6–7 pm, 14 days", value: "8.4 kWh", kwh: expect.closeTo(8.4, 9), other: false },
+        { name: "Driveway lamp", when: "on 7–9 am, 3 days", value: "3.0 kWh", kwh: expect.closeTo(3, 9), other: false },
+      ],
     });
     const html = renderSiteReportMarkup(report);
     expect(html).toContain("<h3>On in the daytime</h3>");
@@ -201,6 +208,11 @@ describe("which lights were on in the daytime, and when", () => {
     const five = buildSiteReport(estate(lamps), null, "2026-09-22T10:00:00Z").daytime!;
     expect(five.items).toEqual(["Lamp 5: on 12–1 pm on 14 days, 7.0 kWh", "Lamp 4: on 12–1 pm on 14 days, 5.6 kWh", "Lamp 3: on 12–1 pm on 14 days, 4.2 kWh"]);
     expect(five.more).toBe("and 2 more");
+    // The chart puts the two not listed together, so its bars add up to all the daytime use (2.8 + 1.4 kWh).
+    expect(five.bars.map(bar => [bar.name, bar.when, bar.value, bar.other])).toEqual([
+      ["Lamp 5", "on 12–1 pm, 14 days", "7.0 kWh", false], ["Lamp 4", "on 12–1 pm, 14 days", "5.6 kWh", false], ["Lamp 3", "on 12–1 pm, 14 days", "4.2 kWh", false],
+      ["Other lights", "2 more lights", "4.2 kWh", true],
+    ]);
     // A lone fourth is named rather than counted.
     const four = buildSiteReport(estate(Object.fromEntries(Object.entries(lamps).slice(1))), null, "2026-09-22T10:00:00Z").daytime!;
     expect([four.items.length, four.more]).toEqual([4, null]);
@@ -208,15 +220,17 @@ describe("which lights were on in the daytime, and when", () => {
 
   it("says so when no light was on in the daytime", () => {
     const daytime = buildSiteReport(estate({ pavilion: ESTATE.pavilion!, playground: ESTATE.playground! }), null, "2026-09-22T10:00:00Z").daytime!;
-    expect([daytime.items, daytime.none]).toEqual([[], "No light was on in the daytime."]);
+    expect([daytime.items, daytime.none, daytime.bars]).toEqual([[], "No light was on in the daytime.", []]);
   });
 
   it("is worded in Chinese and Malay", () => {
     const zh = buildSiteReport(estate(ESTATE, ALWAYS_ON), null, "2026-09-22T10:00:00Z", "zh-Hans").daytime!;
     expect(zh.items[0]).toMatch(/^Corridor lights：.+亮着，共 14 天，8\.4 kWh$/);
     expect(zh.alwaysOn).toBe("按设计一直开着，所以不计入白天用电：Emergency lights。");
+    expect(zh.bars[0]!.when).toMatch(/^.+亮着，共 14 天$/);
     const ms = buildSiteReport(estate(ESTATE, ALWAYS_ON), null, "2026-09-22T10:00:00Z", "ms").daytime!;
     expect(ms.items[1]).toMatch(/^Driveway lamp: menyala .+ pada 3 hari, 3\.0 kWh$/);
+    expect(ms.bars[1]!.when).toMatch(/^menyala .+ pada 3 hari$/);
     expect(ms.rule).toBe("Lampu yang menyala atau padam dalam masa 20 minit dari waktu lampu menyala dikira tepat pada masanya.");
   });
 });

@@ -20,7 +20,20 @@ import { keyPointsMessages } from "./key-points-messages";
 import { useEnergyIqAccess } from "./energyiq-access";
 import { GroupSplit } from "./group-split";
 import { DailyEnergyChart } from "./daily-energy-chart";
-import { kwhText, moneyText } from "@datafoundry/site-report";
+import { kwhText, moneyText, type ReportDaytimeBar } from "@datafoundry/site-report";
+
+/**
+ * Which lights used electricity in the daytime, as bars on one scale (the largest is full width). The bars are
+ * decoration: a screen reader hears each light's name, when it was on and its kWh.
+ */
+export function DaytimeBars({ bars }: { bars: ReportDaytimeBar[] }) {
+  const largest = Math.max(0.001, ...bars.map(bar => bar.kwh));
+  return <ul className={styles.dayBars}>{bars.map(bar => <li key={bar.name} className={bar.other ? styles.dayBarOther : undefined}>
+    <span className={styles.dayBarName}>{bar.name}<small>{bar.when}</small></span>
+    <span className={styles.splitBar} aria-hidden="true"><i style={{ width: `${Math.max(3, bar.kwh / largest * 100).toFixed(1)}%` }} /></span>
+    <span className={styles.splitValue}>{bar.value}</span>
+  </li>)}</ul>;
+}
 
 /** Two sentences that say nearly the same thing ("used after working hours" / "used outside working hours"). */
 const sameText = (left: string, right: string): boolean => {
@@ -161,10 +174,14 @@ export function KeyPoints({projectId}:{projectId:string}) {
         {averageDay && report && <p className={styles.heroFinding}>{report.title.before}<span>{report.title.emphasis}</span></p>}
         {/* The sentence under the headline only when it adds something: often it is the headline again. */}
         {report?.headline ? (() => { const rest = afterTitle(report.headline, `${report.title.before}${report.title.emphasis}`); return rest ? <p>{rest}</p> : null; })() : null}
-        {/* Lights-on sites warned about daytime use: which lights were on in the daytime, and when, largest first. */}
-        {report?.daytime && report.headlineTopic === "daytime" && report.daytime.items.length > 0 && <div className={styles.heroDaytime}>
-          <p>{report.daytime.heading}</p>
-          <ul>{report.daytime.items.map(item => <li key={item}>{item}</li>)}{report.daytime.more && <li>{report.daytime.more}</li>}</ul>
+        {/* Lights-on sites: which lights were on in the daytime, and when, largest first. Under a daytime warning it is
+            "On in the daytime"; when no lights were left on it says where the small share came from ("Where that 1% came from"). */}
+        {report?.daytime && (report.headlineTopic === "daytime" || report.headlineTopic === "night") && report.daytime.items.length > 0 && <div className={styles.heroDaytime}>
+          <p>{report.headlineTopic === "night" ? report.daytime.cameFrom : report.daytime.heading}</p>
+          {/* A bar per light, largest first, then the rest together, so the bars add up to the whole daytime use. A saved
+              report from before the bars keeps its list. */}
+          {report.daytime.bars?.length ? <DaytimeBars bars={report.daytime.bars} />
+            : <ul>{report.daytime.items.map(item => <li key={item}>{item}</li>)}{report.daytime.more && <li>{report.daytime.more}</li>}</ul>}
           {report.daytime.alwaysOn && <p>{report.daytime.alwaysOn}</p>}
         </div>}
         {/* Without a breakdown, one short line by top-level group: each group's share of all use, not of the line above. */}
