@@ -1,44 +1,58 @@
 import { describe, expect, it } from "vitest";
 
-import { DEFAULT_DUCKDB_MEMORY_LIMIT, DEFAULT_DUCKDB_THREADS, duckDbDatabaseConfig, openDuckDbDatabase } from "./duckdb-database-cache.js";
+import {
+  applyDuckDbWriteLimits,
+  DEFAULT_DUCKDB_WRITE_MEMORY_LIMIT,
+  DEFAULT_DUCKDB_WRITE_THREADS,
+  duckDbWriteLimits,
+  openDuckDbDatabase,
+  resetDuckDbWriteLimits,
+} from "./duckdb-database-cache.js";
 
-const settings = async (): Promise<{ memory: string; threads: string }> => {
-  const database = await openDuckDbDatabase(":memory:");
-  try {
-    return await new Promise((resolve, reject) => {
-      database.all("SELECT current_setting('memory_limit') AS memory, current_setting('threads')::VARCHAR AS threads", (error, rows) =>
-        error ? reject(error) : resolve({ memory: String(rows[0]?.memory), threads: String(rows[0]?.threads) }));
-    });
-  } finally {
-    await new Promise<void>((resolve) => database.close(() => resolve()));
-  }
-};
-
-describe("DuckDB memory limit and threads", () => {
-  it("caps every database at 384 MB and one thread unless the server says otherwise", () => {
-    expect([DEFAULT_DUCKDB_MEMORY_LIMIT, DEFAULT_DUCKDB_THREADS]).toEqual(["384MB", "1"]);
-    expect(duckDbDatabaseConfig({})).toEqual({ memory_limit: "384MB", threads: "1" });
-    expect(duckDbDatabaseConfig({ ENERGYIQ_DUCKDB_MEMORY_LIMIT: " 512MB ", ENERGYIQ_DUCKDB_THREADS: "2" })).toEqual({ memory_limit: "512MB", threads: "2" });
-    expect(duckDbDatabaseConfig({ ENERGYIQ_DUCKDB_MEMORY_LIMIT: "1GB" })).toEqual({ memory_limit: "1GB", threads: "1" });
-    // "off" leaves DuckDB's own default for that setting (80% of the memory it can see; one thread per core).
-    expect(duckDbDatabaseConfig({ ENERGYIQ_DUCKDB_MEMORY_LIMIT: "off", ENERGYIQ_DUCKDB_THREADS: "OFF" })).toEqual({});
-    // A value DuckDB would not read never stops the API from starting.
-    expect(duckDbDatabaseConfig({ ENERGYIQ_DUCKDB_MEMORY_LIMIT: "lots", ENERGYIQ_DUCKDB_THREADS: "0" })).toEqual({ memory_limit: "384MB", threads: "1" });
-    expect(duckDbDatabaseConfig({ ENERGYIQ_DUCKDB_MEMORY_LIMIT: "", ENERGYIQ_DUCKDB_THREADS: "two" })).toEqual({ memory_limit: "384MB", threads: "1" });
+describe("DuckDB write limits", () => {
+  it("hold the nightly write to 384 MB and one thread unless the server says otherwise", () => {
+    expect([DEFAULT_DUCKDB_WRITE_MEMORY_LIMIT, DEFAULT_DUCKDB_WRITE_THREADS]).toEqual(["384MB", "1"]);
+    expect(duckDbWriteLimits({})).toEqual({ memoryLimit: "384MB", threads: "1" });
+    expect(duckDbWriteLimits({ ENERGYIQ_DUCKDB_WRITE_MEMORY_LIMIT: " 512MB ", ENERGYIQ_DUCKDB_WRITE_THREADS: "2" })).toEqual({ memoryLimit: "512MB", threads: "2" });
+    // "off" leaves DuckDB's own setting (80% of the memory it can see; one thread per core).
+    expect(duckDbWriteLimits({ ENERGYIQ_DUCKDB_WRITE_MEMORY_LIMIT: "off", ENERGYIQ_DUCKDB_WRITE_THREADS: "OFF" })).toEqual({ memoryLimit: null, threads: null });
+    // A value DuckDB would not read (or that could not be put into SQL safely) falls back to the default.
+    expect(duckDbWriteLimits({ ENERGYIQ_DUCKDB_WRITE_MEMORY_LIMIT: "1GB'; DROP TABLE x; --", ENERGYIQ_DUCKDB_WRITE_THREADS: "0" })).toEqual({ memoryLimit: "384MB", threads: "1" });
+    expect(duckDbWriteLimits({ ENERGYIQ_DUCKDB_WRITE_MEMORY_LIMIT: "", ENERGYIQ_DUCKDB_WRITE_THREADS: "two" })).toEqual({ memoryLimit: "384MB", threads: "1" });
   });
 
-  it("opens databases with those settings", async () => {
-    const previous = { memory: process.env.ENERGYIQ_DUCKDB_MEMORY_LIMIT, threads: process.env.ENERGYIQ_DUCKDB_THREADS };
-    delete process.env.ENERGYIQ_DUCKDB_MEMORY_LIMIT;
-    delete process.env.ENERGYIQ_DUCKDB_THREADS;
+  it("apply to the write only, and the database's real limit comes back after it, every time", async () => {
+    const database = await openDuckDbDatabase(":memory:");
+    const connection = database.connect();
+    const path = `test-${Math.random()}`;
+    // The real limit is DuckDB's buffer manager (pragma_database_size); current_setting only reports the setting.
+    const current = () => new Promise<{ setting: string; real: string; threads: string }>((resolve, reject) => {
+      connection.all(`SELECT current_setting('memory_limit') AS setting, (SELECT memory_limit FROM pragma_database_size()) AS real,
+        current_setting('threads')::VARCHAR AS threads`, (error, rows) =>
+        error ? reject(error) : resolve({ setting: String(rows[0]?.setting), real: String(rows[0]?.real), threads: String(rows[0]?.threads) }));
+    });
     try {
-      // DuckDB reports 384 MB in its own units: 366.2 MiB.
-      expect(await settings()).toEqual({ memory: "366.2 MiB", threads: "1" });
-    } finally {
-      for (const [name, value] of [["ENERGYIQ_DUCKDB_MEMORY_LIMIT", previous.memory], ["ENERGYIQ_DUCKDB_THREADS", previous.threads]] as const) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
+      const before = await current();
+      // Reads keep DuckDB's own settings.
+      expect(before.real).not.toBe("366.2 MiB");
+      const limits = duckDbWriteLimits({});
+      const afterEachWrite: string[] = [];
+      for (let night = 0; night < 3; night += 1) {
+        await applyDuckDbWriteLimits(path, connection, limits);
+        // DuckDB reports 384 MB in its own units: 366.2 MiB.
+        expect(await current()).toEqual({ setting: "366.2 MiB", real: "366.2 MiB", threads: "1" });
+        await resetDuckDbWriteLimits(path, connection, limits);
+        const after = await current();
+        expect(after.threads).toBe(before.threads);
+        expect(after.real).toBe(after.setting);
+        afterEachWrite.push(after.real);
       }
+      // Never left at the write limit, and no smaller after the third write than after the first.
+      expect(afterEachWrite.every((value) => value !== "366.2 MiB")).toBe(true);
+      expect(new Set(afterEachWrite).size).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => connection.close(() => resolve()));
+      await new Promise<void>((resolve) => database.close(() => resolve()));
     }
   });
 });
