@@ -19,13 +19,14 @@
 .hero .heroGroups{margin-top:12px;font-size:14px;font-weight:600;color:var(--hero-quiet)}
 .hero .heroDaytime{margin-top:12px;font-size:14px;color:var(--hero-quiet)}.hero .heroDaytime p{font-size:14px;color:var(--hero-quiet)}.hero .heroDaytime>p:first-child{font-weight:600}.hero .heroDaytime ul{margin:4px 0 0;padding-left:20px;display:grid;gap:2px}
 .hero .heroForecast a{font-weight:600}
-/* Which lights used electricity in the daytime: a bar per light on one scale, then the rest together in grey. */
+/* Which lights used electricity in the daytime: a bar per light on one scale, then the rest together in grey. Both fills
+   are dark enough (OKLCH L < 0.72) for the dark theme to keep them, so the bars stay bright on its dark track. */
 .hero .heroDaytime .dayBars{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:10px;max-width:640px}
 .dayBars li{display:grid;grid-template-columns:minmax(0,1fr) minmax(72px,34%) auto;gap:12px;align-items:center}
 .dayBarName{font-weight:600;color:var(--hero-ink);overflow-wrap:anywhere}
 .dayBarName small{display:block;font-size:13px;font-weight:400;color:var(--hero-quiet)}
-.dayBars .splitBar i{background:#d39b45}
-.dayBars .dayBarOther .splitBar i{background:#9aa9a2}
+.dayBars .splitBar i{background:#c98a2e}
+.dayBars .dayBarOther .splitBar i{background:#8d9b95}
 @media(max-width:600px){.dayBars li{grid-template-columns:minmax(0,1fr) auto;row-gap:6px}.dayBars .splitBar{grid-column:1 / -1;grid-row:2}}
 /* The finding, under the average day and where it goes. */
 /* The project name keeps a row of its own, so on a wide screen the headline never sits beside it. */
@@ -353,6 +354,10 @@ button.splitRow[aria-expanded="true"] .splitChevron{transform:rotate(45deg)}
 :global(:where(html[data-energyiq-theme="dark"])) .hero .heroGroups { color:var(--hero-quiet); }
 :global(:where(html[data-energyiq-theme="dark"])) .hero .heroDaytime { color:var(--hero-quiet); }
 :global(:where(html[data-energyiq-theme="dark"])) .hero .heroDaytime p { color:var(--hero-quiet); }
+:global(:where(html[data-energyiq-theme="dark"])) .dayBarName { color:var(--hero-ink); }
+:global(:where(html[data-energyiq-theme="dark"])) .dayBarName small { color:var(--hero-quiet); }
+:global(:where(html[data-energyiq-theme="dark"])) .dayBars .splitBar i { background:#c98a2e; }
+:global(:where(html[data-energyiq-theme="dark"])) .dayBars .dayBarOther .splitBar i { background:#8d9b95; }
 :global(:where(html[data-energyiq-theme="dark"])) .hero .heroFinding { color:var(--hero-ink); }
 :global(:where(html[data-energyiq-theme="dark"])) .hero .heroFinding span { color:#e8501f; }
 :global(:where(html[data-energyiq-theme="dark"])) .split h3 { color:#75c1ac; }
