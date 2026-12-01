@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import type * as DuckDbModule from "duckdb";
 import type { EnergyIqSnapshotFactScope } from "@datafoundry/metadata";
 
-import { getDuckDbDatabase } from "./duckdb-database-cache.js";
+import { applyDuckDbWriteLimits, duckDbWriteLimits, getDuckDbDatabase, resetDuckDbWriteLimits } from "./duckdb-database-cache.js";
 import { energyCanonicalIntervalIntegritySql } from "./energy-snapshot-guard.js";
 
 export type EnergyRawReadingWrite = {
@@ -228,7 +228,11 @@ export const writeEnergyFactProjectMaterialization = async (
   const connection = database.connect();
   const bulkRoot = mkdtempSync(join(tmpdir(), "energy-fact-bulk-"));
   let bulkFileSequence = 0;
+  // The whole-history rebuild below is the API's largest use of memory: hold it to the write limits so DuckDB spills
+  // to disk instead of growing past the container (duckdb-database-cache.ts), and put DuckDB's settings back after.
+  const writeLimits = duckDbWriteLimits();
   try {
+    await applyDuckDbWriteLimits(databasePath, connection, writeLimits);
     await ensureFactSchema(connection);
     await duckDbRun(connection, "BEGIN TRANSACTION");
     await assertExpectedPreviousFactState(connection, input);
@@ -317,6 +321,7 @@ export const writeEnergyFactProjectMaterialization = async (
     throw error;
   } finally {
     try {
+      await resetDuckDbWriteLimits(databasePath, connection, writeLimits).catch(() => undefined);
       await duckDbClose(connection).catch(ignoreAlreadyClosed);
     } finally {
       cleanupBulkRoot(bulkRoot);
