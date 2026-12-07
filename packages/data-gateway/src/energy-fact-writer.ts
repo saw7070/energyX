@@ -228,8 +228,8 @@ export const writeEnergyFactProjectMaterialization = async (
   const connection = database.connect();
   const bulkRoot = mkdtempSync(join(tmpdir(), "energy-fact-bulk-"));
   let bulkFileSequence = 0;
-  // The whole-history rebuild below is the API's largest use of memory: hold it to the write limits so DuckDB spills
-  // to disk instead of growing past the container (duckdb-database-cache.ts), and put DuckDB's settings back after.
+  // The canonical rebuild below is the API's largest use of memory: hold it to the write limits so DuckDB spills to
+  // disk instead of growing past the container (duckdb-database-cache.ts), and put DuckDB's settings back after.
   const writeLimits = duckDbWriteLimits();
   try {
     await applyDuckDbWriteLimits(databasePath, connection, writeLimits);
@@ -1074,6 +1074,36 @@ const validateProjectMaterializationInput = (input: EnergyFactProjectMaterializa
   }
 };
 
+/**
+ * Most Projects are rebuilt in one group. A larger one is rebuilt a few meters at a time: every rebuild step works
+ * on one meter's rows at a time, so a group gives exactly the rows the whole Project would, while DuckDB only holds
+ * that group's rows. Counted across the Source and canonical tables.
+ */
+export const CANONICAL_GROUP_ROW_BUDGET = 200_000;
+
+/** ENERGYIQ_CANONICAL_GROUP_ROW_BUDGET overrides the group size (a positive whole number of rows). */
+export const canonicalGroupRowBudget = (env: NodeJS.ProcessEnv = process.env): number => {
+  const value = Number(env.ENERGYIQ_CANONICAL_GROUP_ROW_BUDGET);
+  return Number.isSafeInteger(value) && value > 0 ? value : CANONICAL_GROUP_ROW_BUDGET;
+};
+
+type CanonicalMeterGroup = { meterNodeIds: string[] } | { nullMeter: true };
+
+/** SQL fragments for one group: every value is an escaped literal, so the long statements need no parameters. */
+type CanonicalGroupScope = {
+  project: string;
+  sources: string;
+  timezone: string;
+  meters: (column: string) => string;
+};
+
+/**
+ * Rebuilds the Project's canonical facts from its manifest sources: the same rows as rebuilding the whole history in
+ * one go, but computed a group of meters at a time, each step in a single statement, and only rows that changed are
+ * written. A nightly update so touches its recent days instead of deleting and re-inserting the whole history, and
+ * builds no temporary tables. The heavy statements run through duckDbExec, which frees their working memory as soon
+ * as they finish (see there).
+ */
 const publishCanonicalProjectFacts = async (
   connection: DuckDbModule.Connection,
   projectId: string,
@@ -1081,19 +1111,673 @@ const publishCanonicalProjectFacts = async (
   snapshotFactScope: EnergyIqSnapshotFactScope,
 ): Promise<number> => {
   const canonicalRebuildStartedAt = performance.now();
-  await rebuildCanonicalNormalizedReadings(connection, projectId, snapshotFactScope.sourceSha256);
-  await rebuildCanonicalSourceIntervals(connection, projectId, snapshotFactScope.sourceSha256);
-  await rebuildCanonicalSourceQualityEvents(connection, projectId, snapshotFactScope.sourceSha256);
-  await markRawOverlapConflicts(connection, projectId, snapshotFactScope.sourceSha256);
-  await assertNoAmbiguousOverlapConflicts(connection, projectId);
-  await deduplicateCanonicalRows(connection, projectId);
-  await rebuildProjectCumulativeIntervals(connection, projectId, timezone);
-  await rebuildProjectEventCumulativeIntervals(connection, projectId, timezone);
-  await rebuildProjectCumulativeQualityEvents(connection, projectId);
-  await rebuildProjectEventCumulativeQualityEvents(connection, projectId);
+  const sources = snapshotFactScope.sourceSha256.map((value) => value.toLocaleLowerCase());
+  // Each change is worked out twice (rows to delete, then rows to add), so both must come out bit for bit the same:
+  // one thread keeps sums in the same order.
+  const restoreThreads = await useSingleDuckDbThread(connection);
+  try {
+    const groups = await readCanonicalMeterGroups(connection, projectId);
+    const scopes = groups.map((group) => canonicalGroupScope(projectId, sources, timezone, group));
+    // Readings first, for every group: an Import Batch counts as a Tuya event batch when any of its readings won,
+    // whichever meter it belongs to, and the intervals below need that.
+    for (const scope of scopes) {
+      await markRawOverlapConflicts(connection, scope);
+      await assertNoAmbiguousOverlapConflicts(connection, scope);
+      await applyCanonicalGroupRows(connection, {
+        table: "normalized_meter_readings",
+        columns: NORMALIZED_COLUMNS,
+        ctes: canonicalNormalizedCtes(scope),
+        desired: "desired_normalized",
+        scope,
+      });
+    }
+    const eventBatchIds = await readCanonicalEventBatchIds(connection, projectId);
+    for (const scope of scopes) {
+      await applyCanonicalGroupRows(connection, {
+        table: "energy_interval_facts",
+        columns: FACT_COLUMNS,
+        ctes: canonicalIntervalCtes(scope, eventBatchIds),
+        desired: "desired_intervals",
+        scope,
+      });
+      // After the intervals: the Tuya resampling summary counts this group's canonical intervals.
+      await applyCanonicalGroupRows(connection, {
+        table: "energy_quality_events",
+        columns: QUALITY_COLUMNS,
+        ctes: canonicalQualityCtes(scope),
+        desired: "desired_quality",
+        scope,
+      });
+    }
+  } finally {
+    await restoreThreads();
+  }
   await writeProjectFactState(connection, snapshotFactScope);
   return elapsedMs(canonicalRebuildStartedAt);
 };
+
+const useSingleDuckDbThread = async (connection: DuckDbModule.Connection): Promise<() => Promise<void>> => {
+  const row = await duckDbGet(connection, "SELECT current_setting('threads') AS threads");
+  const threads = Number(row.threads);
+  if (threads === 1) return async () => undefined;
+  await duckDbRun(connection, "SET threads = 1");
+  return async () => {
+    await duckDbRun(connection, Number.isSafeInteger(threads) && threads > 0 ? `SET threads = ${threads}` : "RESET threads");
+  };
+};
+
+/**
+ * Every meter with a Source or canonical row in this Project, packed into groups of about the row budget. A meter
+ * whose rows have all gone is still listed, so its old canonical rows are removed. Rows without a meter (unmapped
+ * labels, some quality events) form their own group.
+ */
+const readCanonicalMeterGroups = async (
+  connection: DuckDbModule.Connection,
+  projectId: string,
+): Promise<CanonicalMeterGroup[]> => {
+  const tables = [
+    "raw_meter_readings",
+    "energy_source_normalized_readings",
+    "energy_source_interval_facts",
+    "energy_source_quality_events",
+    "normalized_meter_readings",
+    "energy_interval_facts",
+    "energy_quality_events",
+  ];
+  const rows = await duckDbAll(connection, `
+    SELECT meter_node_id, SUM(row_count) AS row_count
+    FROM (
+      ${tables.map((table) => `SELECT meter_node_id, COUNT(*) AS row_count FROM ${table} WHERE project_id = ? GROUP BY meter_node_id`).join("\n      UNION ALL\n      ")}
+    )
+    GROUP BY meter_node_id
+    ORDER BY meter_node_id NULLS FIRST
+  `, tables.map(() => projectId));
+  const budget = canonicalGroupRowBudget();
+  const groups: CanonicalMeterGroup[] = [];
+  let current: string[] = [];
+  let currentRows = 0;
+  for (const row of rows) {
+    if (row.meter_node_id === null || row.meter_node_id === undefined) {
+      groups.push({ nullMeter: true });
+      continue;
+    }
+    const rowCount = Number(row.row_count ?? 0);
+    if (current.length > 0 && currentRows + rowCount > budget) {
+      groups.push({ meterNodeIds: current });
+      current = [];
+      currentRows = 0;
+    }
+    current.push(String(row.meter_node_id));
+    currentRows += rowCount;
+  }
+  if (current.length > 0) groups.push({ meterNodeIds: current });
+  return groups;
+};
+
+const canonicalGroupScope = (
+  projectId: string,
+  sources: readonly string[],
+  timezone: string,
+  group: CanonicalMeterGroup,
+): CanonicalGroupScope => ({
+  project: sqlQuoted(projectId),
+  sources: `(${sources.map(sqlQuoted).join(", ")})`,
+  timezone: sqlQuoted(timezone),
+  meters: (column) => "meterNodeIds" in group
+    ? `${column} IN (${group.meterNodeIds.map(sqlQuoted).join(", ")})`
+    : `${column} IS NULL`,
+});
+
+/** This group's rows from the manifest sources of a Source table. */
+const groupSourceRowsSql = (scope: CanonicalGroupScope, table: string, columns: readonly string[]): string => `
+  SELECT ${columns.join(", ")}
+  FROM ${table}
+  WHERE project_id = ${scope.project}
+    AND lower(source_sha256) IN ${scope.sources}
+    AND ${scope.meters("meter_node_id")}`;
+
+/** Import Batches with a canonical Tuya event reading on any meter of the Project. */
+const readCanonicalEventBatchIds = async (
+  connection: DuckDbModule.Connection,
+  projectId: string,
+): Promise<string[]> => (await duckDbAll(connection, `
+  SELECT DISTINCT import_batch_id
+  FROM normalized_meter_readings
+  WHERE project_id = ? AND source_reading_kind = 'cumulative_energy_event' AND import_batch_id IS NOT NULL
+  ORDER BY import_batch_id
+`, [projectId])).map((row) => String(row.import_batch_id));
+
+/**
+ * Makes this group's rows in a canonical table equal to the `desired` rows of `ctes`, writing only the difference.
+ * Identical rows are matched one to one, so a row that should appear twice stays twice.
+ */
+const applyCanonicalGroupRows = async (
+  connection: DuckDbModule.Connection,
+  input: {
+    table: string;
+    columns: readonly string[];
+    ctes: string;
+    desired: string;
+    scope: CanonicalGroupScope;
+  },
+): Promise<void> => {
+  const columns = input.columns.join(", ");
+  const currentRows = `FROM ${input.table} WHERE project_id = ${input.scope.project} AND ${input.scope.meters("meter_node_id")}`;
+  const sameRow = [...input.columns, "canonical_copy"]
+    .map((column) => `current_row.${column} IS NOT DISTINCT FROM desired_row.${column}`)
+    .join(" AND ");
+  await duckDbExec(connection, `
+    DELETE FROM ${input.table}
+    WHERE rowid IN (
+      WITH ${input.ctes},
+      canonical_desired AS (
+        SELECT ${columns}, ROW_NUMBER() OVER (PARTITION BY ${columns}) AS canonical_copy
+        FROM ${input.desired}
+      ),
+      canonical_current AS (
+        SELECT rowid AS canonical_rowid, ${columns}, ROW_NUMBER() OVER (PARTITION BY ${columns}) AS canonical_copy
+        ${currentRows}
+      )
+      SELECT current_row.canonical_rowid
+      FROM canonical_current current_row
+      WHERE NOT EXISTS (SELECT 1 FROM canonical_desired desired_row WHERE ${sameRow})
+    )
+  `);
+  await duckDbExec(connection, `
+    INSERT INTO ${input.table} (${columns})
+    WITH ${input.ctes}
+    SELECT ${columns}
+    FROM (
+      SELECT ${columns} FROM ${input.desired}
+      EXCEPT ALL
+      SELECT ${columns} ${currentRows}
+    )
+  `);
+};
+
+/**
+ * Flags this group's manifest raw readings that disagree with another manifest reading of the same meter and time;
+ * every other raw reading of the group ends up unflagged. Only rows whose flag changes are written.
+ */
+const markRawOverlapConflicts = async (
+  connection: DuckDbModule.Connection,
+  scope: CanonicalGroupScope,
+): Promise<void> => {
+  const conflict = `(
+    lower(target.source_sha256) IN ${scope.sources}
+    AND target.event_time IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+      FROM raw_meter_readings candidate
+      WHERE candidate.project_id = target.project_id
+        AND ${scope.meters("candidate.meter_node_id")}
+        AND lower(candidate.source_sha256) IN ${scope.sources}
+        AND candidate.meter_node_id = target.meter_node_id
+        AND candidate.event_time = target.event_time
+        AND candidate.active_energy_kwh <> target.active_energy_kwh
+    )
+  )`;
+  const groupRows = `target.project_id = ${scope.project} AND ${scope.meters("target.meter_node_id")}`;
+  await duckDbExec(connection, `
+    UPDATE raw_meter_readings target
+    SET is_overlap_conflict = TRUE
+    WHERE ${groupRows} AND target.is_overlap_conflict IS DISTINCT FROM TRUE AND ${conflict}
+  `);
+  await duckDbExec(connection, `
+    UPDATE raw_meter_readings target
+    SET is_overlap_conflict = FALSE
+    WHERE ${groupRows} AND target.is_overlap_conflict IS DISTINCT FROM FALSE AND NOT COALESCE(${conflict}, FALSE)
+  `);
+};
+
+/** Fails when two manifest sources covering the same span disagree about this group's readings or intervals. */
+const assertNoAmbiguousOverlapConflicts = async (
+  connection: DuckDbModule.Connection,
+  scope: CanonicalGroupScope,
+): Promise<void> => {
+  try {
+    await duckDbExec(connection, `
+      WITH normalized_sourced AS (
+        SELECT *, MAX(event_time) OVER (
+          PARTITION BY project_id, meter_node_id, source_sha256
+        ) AS source_coverage_end
+        FROM (${groupSourceRowsSql(scope, "energy_source_normalized_readings", NORMALIZED_COLUMNS)})
+      ),
+      interval_sourced AS (
+        SELECT *, MAX(interval_end) OVER (
+          PARTITION BY project_id, meter_node_id, source_sha256
+        ) AS source_coverage_end
+        FROM (${groupSourceRowsSql(scope, "energy_source_interval_facts", FACT_COLUMNS)})
+      )
+      SELECT CASE WHEN EXISTS (
+        SELECT 1
+        FROM normalized_sourced left_source
+        JOIN normalized_sourced right_source
+          ON right_source.project_id = left_source.project_id
+          AND right_source.meter_node_id = left_source.meter_node_id
+          AND right_source.event_time = left_source.event_time
+          AND right_source.source_sha256 > left_source.source_sha256
+          AND right_source.source_coverage_end = left_source.source_coverage_end
+          AND right_source.active_energy_kwh IS DISTINCT FROM left_source.active_energy_kwh
+      ) OR EXISTS (
+        SELECT 1
+        FROM interval_sourced left_source
+        JOIN interval_sourced right_source
+          ON right_source.project_id = left_source.project_id
+          AND right_source.meter_node_id = left_source.meter_node_id
+          AND right_source.interval_start = left_source.interval_start
+          AND right_source.source_sha256 > left_source.source_sha256
+          AND right_source.source_coverage_end = left_source.source_coverage_end
+          AND (
+            right_source.interval_end IS DISTINCT FROM left_source.interval_end
+            OR right_source.usage_kwh IS DISTINCT FROM left_source.usage_kwh
+            OR right_source.quality_status IS DISTINCT FROM left_source.quality_status
+          )
+      ) THEN error('ENERGYIQ_OVERLAP_CONFLICT_AMBIGUOUS') END
+    `);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("ENERGYIQ_OVERLAP_CONFLICT_AMBIGUOUS")) {
+      throw new Error("ENERGYIQ_OVERLAP_CONFLICT_AMBIGUOUS");
+    }
+    throw error;
+  }
+};
+
+/**
+ * One row per meter and time: the one from the source whose coverage of that meter ends latest, then by source file
+ * and Import Batch.
+ */
+const preferredSourceRowsCtes = (input: {
+  name: string;
+  sourceSql: string;
+  columns: readonly string[];
+  timestampColumn: string;
+  coverageColumn?: string;
+}): string => `
+  ${input.name}_source AS (${input.sourceSql}),
+  ${input.name}_ranked_sources AS (
+    SELECT *,
+      MAX(${input.coverageColumn ?? input.timestampColumn}) OVER (
+        PARTITION BY project_id, meter_node_id, source_sha256
+      ) AS source_coverage_end
+    FROM ${input.name}_source
+  ),
+  ${input.name}_ranked_rows AS (
+    SELECT *, ROW_NUMBER() OVER (
+      PARTITION BY project_id, meter_node_id, ${input.timestampColumn}
+      ORDER BY source_coverage_end DESC, source_file DESC, COALESCE(import_batch_id, '') DESC
+    ) AS source_rank
+    FROM ${input.name}_ranked_sources
+  ),
+  ${input.name} AS (
+    SELECT ${input.columns.join(", ")}
+    FROM ${input.name}_ranked_rows
+    WHERE source_rank = 1
+  )`;
+
+const canonicalNormalizedCtes = (scope: CanonicalGroupScope): string => preferredSourceRowsCtes({
+  name: "desired_normalized",
+  sourceSql: groupSourceRowsSql(scope, "energy_source_normalized_readings", NORMALIZED_COLUMNS),
+  columns: NORMALIZED_COLUMNS,
+  timestampColumn: "event_time",
+});
+
+/** This group's canonical readings, as written by the readings pass. */
+const groupNormalizedCte = (scope: CanonicalGroupScope): string => `
+  group_normalized AS (
+    SELECT ${NORMALIZED_COLUMNS.join(", ")}
+    FROM normalized_meter_readings
+    WHERE project_id = ${scope.project} AND ${scope.meters("meter_node_id")}
+  )`;
+
+/** Adjacent canonical cumulative readings, each pair classified against its meter's usual reporting interval. */
+const cumulativePairsCtes = `
+  cumulative_ordered AS (
+    SELECT *,
+      LAG(event_time) OVER series_order AS previous_event_time,
+      LAG(active_energy_kwh) OVER series_order AS previous_active_energy_kwh
+    FROM group_normalized
+    WHERE source_reading_kind = 'cumulative_energy'
+    WINDOW series_order AS (
+      PARTITION BY project_id, resource, meter_node_id
+      ORDER BY event_time
+    )
+  ),
+  cumulative_unclassified AS (
+    SELECT *,
+      date_diff('millisecond', previous_event_time, event_time) / 60000.0 AS elapsed_minutes,
+      active_energy_kwh - previous_active_energy_kwh AS raw_delta_kwh
+    FROM cumulative_ordered
+    WHERE previous_event_time IS NOT NULL
+  ),
+  cumulative_adjacent AS (
+    SELECT *, median(elapsed_minutes) OVER (
+      PARTITION BY project_id, resource, meter_node_id
+    ) AS typical_elapsed_minutes
+    FROM cumulative_unclassified
+  ),
+  cumulative_pairs AS (
+    SELECT *, CASE
+      WHEN raw_delta_kwh < 0 THEN 'negative_delta'
+      WHEN elapsed_minutes > typical_elapsed_minutes + greatest(0.1, typical_elapsed_minutes * 0.01) THEN 'gap'
+      WHEN elapsed_minutes < typical_elapsed_minutes - greatest(0.1, typical_elapsed_minutes * 0.01) THEN 'irregular_interval'
+      ELSE 'ok'
+    END AS quality_status
+    FROM cumulative_adjacent
+  )`;
+
+/** Adjacent canonical Tuya event readings, each pair classified as real use, an idle spell or an outage. */
+const eventPairsCtes = (): string => `
+  event_ordered AS (
+    SELECT *,
+      LAG(event_time) OVER series_order AS previous_event_time,
+      LAG(active_energy_kwh) OVER series_order AS previous_active_energy_kwh
+    FROM group_normalized
+    WHERE source_reading_kind = 'cumulative_energy_event'
+    WINDOW series_order AS (
+      PARTITION BY project_id, resource, meter_node_id
+      ORDER BY event_time
+    )
+  ),
+  event_pair_values AS (
+    SELECT *,
+      date_diff('millisecond', previous_event_time, event_time) AS elapsed_milliseconds,
+      active_energy_kwh - previous_active_energy_kwh AS raw_delta_kwh
+    FROM event_ordered
+    WHERE previous_event_time IS NOT NULL
+  ),
+  event_classified AS (
+    SELECT *,
+      elapsed_milliseconds > ${TUYA_OUTAGE_MIN_HOURS * 3_600_000}
+        AND raw_delta_kwh >= ${TUYA_OUTAGE_MIN_KWH} AS is_quiet_with_use,
+      MAX(CASE WHEN elapsed_milliseconds BETWEEN ${TUYA_RATE_MIN_PAIR_MS} AND ${TUYA_RATE_MAX_PAIR_MS} AND raw_delta_kwh > 0
+        THEN raw_delta_kwh * ${TUYA_REPORT_SLOT_MS}.0 / elapsed_milliseconds END) OVER (
+        PARTITION BY project_id, resource, meter_node_id
+      ) AS hourly_peak_kwh,
+      CAST(LEAST(${TUYA_REPORT_SLOT_MS}, COALESCE(MEDIAN(CASE WHEN elapsed_milliseconds BETWEEN 60000 AND ${TUYA_RATE_MAX_PAIR_MS}
+        THEN elapsed_milliseconds END) OVER (PARTITION BY project_id, resource, meter_node_id), ${TUYA_REPORT_SLOT_MS})) AS BIGINT) AS report_slot_ms
+    FROM event_pair_values
+  ),
+  event_pairs AS (
+    SELECT * EXCLUDE (is_quiet_with_use, hourly_peak_kwh),
+      COALESCE(
+        is_quiet_with_use
+          AND hourly_peak_kwh > 0
+          AND raw_delta_kwh <= ${TUYA_IDLE_CLOSING_MAX_HOURLY_PEAKS} * hourly_peak_kwh,
+        FALSE
+      ) AS is_idle_then_use,
+      COALESCE(is_quiet_with_use, FALSE)
+        AND NOT COALESCE(
+          hourly_peak_kwh > 0 AND raw_delta_kwh <= ${TUYA_IDLE_CLOSING_MAX_HOURLY_PEAKS} * hourly_peak_kwh,
+          FALSE
+        ) AS is_outage
+    FROM event_classified
+  )`;
+
+/**
+ * This group's canonical intervals: the preferred Source intervals, with cumulative ones replaced by one per pair of
+ * adjacent canonical cumulative readings, and those of Tuya event batches replaced by 15-minute intervals resampled
+ * from the readings.
+ */
+const canonicalIntervalCtes = (scope: CanonicalGroupScope, eventBatchIds: readonly string[]): string => `
+  ${groupNormalizedCte(scope)},
+  ${preferredSourceRowsCtes({
+    name: "preferred_intervals",
+    sourceSql: groupSourceRowsSql(scope, "energy_source_interval_facts", FACT_COLUMNS),
+    columns: FACT_COLUMNS,
+    timestampColumn: "interval_start",
+    coverageColumn: "interval_end",
+  })},
+  ${cumulativePairsCtes},
+  cumulative_intervals AS (
+    SELECT
+      workspace_id, project_id, import_batch_id, resource, meter_node_id, scope_id,
+      level_node_id AS parent_node_id, level_node_id, device_name,
+      category AS appliance, device_name AS circuit_name, category, meter_role,
+      'cumulative_energy' AS source_reading_kind,
+      previous_event_time AS interval_start, event_time AS interval_end, elapsed_minutes,
+      active_energy_kwh, previous_active_energy_kwh, raw_delta_kwh,
+      CASE WHEN quality_status IN ('ok', 'gap') THEN raw_delta_kwh ELSE NULL END AS usage_kwh,
+      CASE WHEN quality_status IN ('ok', 'gap') THEN raw_delta_kwh / (elapsed_minutes / 60.0) ELSE NULL END AS average_kw,
+      quality_status,
+      CAST(timezone(${scope.timezone}, previous_event_time) AS DATE) AS local_date,
+      CAST(date_part('hour', timezone(${scope.timezone}, previous_event_time)) AS INTEGER) AS local_hour,
+      CASE WHEN date_part('isodow', timezone(${scope.timezone}, previous_event_time)) IN (6, 7)
+        THEN 'weekend' ELSE 'weekday' END AS day_type,
+      CAST(NULL AS BOOLEAN) AS is_operating,
+      source_file, source_sha256
+    FROM cumulative_pairs
+  ),
+  ${eventPairsCtes()},
+  -- An idle spell becomes two segments: nothing used until the meter's final report slot, then the whole delta in it.
+  event_segments AS (
+    SELECT * FROM event_pairs WHERE NOT is_idle_then_use
+    UNION ALL BY NAME
+    SELECT * REPLACE (
+      event_time - report_slot_ms * INTERVAL '1 millisecond' AS event_time,
+      elapsed_milliseconds - report_slot_ms AS elapsed_milliseconds,
+      CAST(0 AS DOUBLE) AS raw_delta_kwh
+    ) FROM event_pairs WHERE is_idle_then_use
+    UNION ALL BY NAME
+    SELECT * REPLACE (
+      event_time - report_slot_ms * INTERVAL '1 millisecond' AS previous_event_time,
+      report_slot_ms AS elapsed_milliseconds
+    ) FROM event_pairs WHERE is_idle_then_use
+  ),
+  event_contributions AS (
+    SELECT
+      pairs.*,
+      grid.interval_start,
+      grid.interval_start + INTERVAL '15 minutes' AS interval_end,
+      greatest(pairs.previous_event_time, grid.interval_start) AS overlap_start,
+      least(pairs.event_time, grid.interval_start + INTERVAL '15 minutes') AS overlap_end,
+      date_diff(
+        'millisecond',
+        greatest(pairs.previous_event_time, grid.interval_start),
+        least(pairs.event_time, grid.interval_start + INTERVAL '15 minutes')
+      ) AS overlap_milliseconds
+    FROM event_segments pairs
+    CROSS JOIN LATERAL generate_series(
+      time_bucket(INTERVAL '15 minutes', pairs.previous_event_time),
+      time_bucket(INTERVAL '15 minutes', pairs.event_time - INTERVAL '1 microsecond'),
+      INTERVAL '15 minutes'
+    ) AS grid(interval_start)
+    WHERE pairs.elapsed_milliseconds > 0
+  ),
+  event_aggregated AS (
+    SELECT
+      project_id, resource, meter_node_id, interval_start,
+      interval_start + INTERVAL '15 minutes' AS interval_end,
+      SUM(overlap_milliseconds) AS covered_milliseconds,
+      COUNT(*) FILTER (WHERE raw_delta_kwh < 0) AS negative_pair_count,
+      BOOL_OR(is_outage) AS estimated,
+      ARG_MAX(workspace_id, event_time) AS workspace_id,
+      ARG_MAX(import_batch_id, event_time) AS import_batch_id,
+      ARG_MAX(scope_id, event_time) AS scope_id,
+      ARG_MAX(level_node_id, event_time) AS level_node_id,
+      ARG_MAX(device_name, event_time) AS device_name,
+      ARG_MAX(category, event_time) AS category,
+      ARG_MAX(meter_role, event_time) AS meter_role,
+      ARG_MAX(source_file, event_time) AS source_file,
+      ARG_MAX(source_sha256, event_time) AS source_sha256,
+      ARG_MIN(
+        previous_active_energy_kwh + raw_delta_kwh * (
+          date_diff('millisecond', previous_event_time, overlap_start)::DOUBLE
+          / elapsed_milliseconds
+        ),
+        overlap_start
+      ) AS previous_active_energy_kwh,
+      SUM(raw_delta_kwh * (overlap_milliseconds::DOUBLE / elapsed_milliseconds)) AS usage_kwh
+    FROM event_contributions
+    GROUP BY project_id, resource, meter_node_id, interval_start
+  ),
+  event_intervals AS (
+    SELECT
+      workspace_id, project_id, import_batch_id, resource, meter_node_id, scope_id,
+      level_node_id AS parent_node_id, level_node_id, device_name,
+      category AS appliance, device_name AS circuit_name, category, meter_role,
+      'interval_usage' AS source_reading_kind,
+      interval_start, interval_end, 15.0 AS elapsed_minutes,
+      previous_active_energy_kwh + usage_kwh AS active_energy_kwh,
+      previous_active_energy_kwh,
+      usage_kwh AS raw_delta_kwh,
+      usage_kwh,
+      usage_kwh * 4.0 AS average_kw,
+      CASE WHEN estimated THEN 'gap' ELSE 'ok' END AS quality_status,
+      CAST(timezone(${scope.timezone}, interval_start) AS DATE) AS local_date,
+      CAST(date_part('hour', timezone(${scope.timezone}, interval_start)) AS INTEGER) AS local_hour,
+      CASE WHEN date_part('isodow', timezone(${scope.timezone}, interval_start)) IN (6, 7)
+        THEN 'weekend' ELSE 'weekday' END AS day_type,
+      CAST(NULL AS BOOLEAN) AS is_operating,
+      source_file, source_sha256
+    FROM event_aggregated
+    WHERE abs(covered_milliseconds - 900000) <= 1
+      AND negative_pair_count = 0
+      AND usage_kwh >= -0.000000001
+  ),
+  desired_intervals_kept AS (
+    SELECT ${FACT_COLUMNS.join(", ")} FROM preferred_intervals
+    WHERE source_reading_kind IS DISTINCT FROM 'cumulative_energy'
+    UNION ALL
+    SELECT ${FACT_COLUMNS.join(", ")} FROM cumulative_intervals
+  ),
+  desired_intervals AS (
+    SELECT ${FACT_COLUMNS.join(", ")} FROM desired_intervals_kept
+    ${eventBatchIds.length > 0
+      ? `WHERE NOT COALESCE(import_batch_id IN (${eventBatchIds.map(sqlQuoted).join(", ")}), FALSE)`
+      : ""}
+    UNION ALL
+    SELECT ${FACT_COLUMNS.join(", ")} FROM event_intervals
+  )`;
+
+/**
+ * This group's canonical quality events: the manifest Source events, with the derived cumulative and Tuya events
+ * (first readings, gaps, drops, outages, the resampling summary) worked out again from the canonical readings.
+ */
+const canonicalQualityCtes = (scope: CanonicalGroupScope): string => `
+  ${groupNormalizedCte(scope)},
+  ${cumulativePairsCtes},
+  ${eventPairsCtes()},
+  group_source_quality AS (${groupSourceRowsSql(scope, "energy_source_quality_events", QUALITY_COLUMNS)}),
+  desired_quality AS (
+    SELECT ${QUALITY_COLUMNS.join(", ")} FROM group_source_quality
+    WHERE NOT COALESCE(source_reading_kind = 'cumulative_energy'
+        AND code IN ('boundary', 'gap', 'irregular_interval', 'negative_delta'), FALSE)
+      AND NOT COALESCE(source_reading_kind = 'cumulative_energy_event'
+        AND code IN ('boundary', 'negative_delta', 'gap', 'tuya_event_readings_resampled'), FALSE)
+    UNION ALL
+    SELECT
+      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
+      'boundary' AS code, 'warning' AS severity,
+      json_object('reason', 'No previous canonical cumulative reading exists in this Project.') AS details_json,
+      'cumulative_energy' AS source_reading_kind,
+      source_sha256
+    FROM (
+      SELECT *, ROW_NUMBER() OVER (
+        PARTITION BY project_id, resource, meter_node_id
+        ORDER BY event_time
+      ) AS reading_rank
+      FROM group_normalized
+      WHERE source_reading_kind = 'cumulative_energy'
+    ) ranked_readings
+    WHERE reading_rank = 1
+    UNION ALL
+    SELECT
+      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
+      quality_status AS code,
+      CASE WHEN quality_status = 'negative_delta' THEN 'error' ELSE 'warning' END AS severity,
+      json_object('elapsedMinutes', elapsed_minutes, 'rawDeltaKwh', raw_delta_kwh) AS details_json,
+      'cumulative_energy' AS source_reading_kind,
+      source_sha256
+    FROM cumulative_pairs
+    WHERE quality_status <> 'ok'
+    UNION ALL
+    SELECT
+      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
+      'boundary' AS code, 'warning' AS severity,
+      json_object('reason', 'No earlier canonical Tuya cumulative event exists in this Project.') AS details_json,
+      'cumulative_energy_event' AS source_reading_kind,
+      source_sha256
+    FROM (
+      SELECT *, ROW_NUMBER() OVER (
+        PARTITION BY project_id, resource, meter_node_id
+        ORDER BY event_time
+      ) AS reading_rank
+      FROM group_normalized
+      WHERE source_reading_kind = 'cumulative_energy_event'
+    ) ranked_events
+    WHERE reading_rank = 1
+    UNION ALL
+    SELECT
+      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
+      'negative_delta' AS code, 'error' AS severity,
+      json_object(
+        'intervalStart', previous_event_time,
+        'intervalEnd', event_time,
+        'rawDeltaKwh', raw_delta_kwh
+      ) AS details_json,
+      'cumulative_energy_event' AS source_reading_kind,
+      source_sha256
+    FROM event_pairs
+    WHERE raw_delta_kwh < 0
+    UNION ALL
+    -- One record per outage: when the meter went quiet, when it came back and how much it counted meanwhile.
+    SELECT
+      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
+      'gap' AS code, 'warning' AS severity,
+      json_object(
+        'intervalStart', previous_event_time,
+        'intervalEnd', event_time,
+        'elapsedMinutes', elapsed_milliseconds / 60000.0,
+        'rawDeltaKwh', raw_delta_kwh,
+        'reason', 'offline_catch_up_estimated'
+      ) AS details_json,
+      'cumulative_energy_event' AS source_reading_kind,
+      source_sha256
+    FROM event_pairs
+    WHERE is_outage
+    UNION ALL
+    SELECT
+      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
+      'tuya_event_readings_resampled' AS code, 'warning' AS severity,
+      json_object(
+        'method', 'piecewise_linear_cumulative_interpolation',
+        'targetIntervalMinutes', 15,
+        'sourceReadingCount', source_reading_count,
+        'sourceBatchCount', source_batch_count,
+        'emittedIntervalCount', emitted_interval_count,
+        'sourceCoverageFrom', source_coverage_from,
+        'sourceCoverageTo', source_coverage_to,
+        'partialBoundaryIntervalsExcluded', true
+      ) AS details_json,
+      'cumulative_energy_event' AS source_reading_kind,
+      source_sha256
+    FROM (
+      SELECT
+        readings.workspace_id,
+        readings.project_id,
+        ARG_MAX(readings.import_batch_id, readings.event_time) AS import_batch_id,
+        readings.meter_node_id,
+        ARG_MAX(readings.device_name, readings.event_time) AS device_name,
+        MAX(readings.event_time) AS event_time,
+        COUNT(*) AS source_reading_count,
+        COUNT(DISTINCT readings.import_batch_id) AS source_batch_count,
+        MIN(readings.event_time) AS source_coverage_from,
+        MAX(readings.event_time) AS source_coverage_to,
+        ARG_MAX(readings.source_sha256, readings.event_time) AS source_sha256,
+        (
+          SELECT COUNT(*)
+          FROM energy_interval_facts facts
+          WHERE facts.project_id = readings.project_id
+            AND ${scope.meters("facts.meter_node_id")}
+            AND facts.meter_node_id = readings.meter_node_id
+            AND facts.source_reading_kind = 'interval_usage'
+        ) AS emitted_interval_count
+      FROM group_normalized readings
+      WHERE readings.source_reading_kind = 'cumulative_energy_event'
+      GROUP BY readings.workspace_id, readings.project_id, readings.meter_node_id
+    ) meter_summary
+  )`;
 
 const assertExpectedPreviousFactState = async (
   connection: DuckDbModule.Connection,
@@ -1109,51 +1793,6 @@ const assertExpectedPreviousFactState = async (
     && row.data_snapshot_id !== input.snapshotFactScope.dataSnapshotId) {
     throw new Error(`ENERGYIQ_SNAPSHOT_STALE:${row.data_snapshot_id}`);
   }
-};
-
-const rebuildCanonicalNormalizedReadings = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-  sourceSha256: readonly string[],
-): Promise<void> => {
-  const placeholders = sourceSha256.map(() => "?").join(", ");
-  await duckDbRun(connection, "DELETE FROM normalized_meter_readings WHERE project_id = ?", [projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO normalized_meter_readings (${NORMALIZED_COLUMNS.join(", ")})
-    SELECT ${NORMALIZED_COLUMNS.join(", ")}
-    FROM energy_source_normalized_readings
-    WHERE project_id = ? AND lower(source_sha256) IN (${placeholders})
-  `, [projectId, ...sourceSha256.map((value) => value.toLocaleLowerCase())]);
-};
-
-const rebuildCanonicalSourceQualityEvents = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-  sourceSha256: readonly string[],
-): Promise<void> => {
-  const placeholders = sourceSha256.map(() => "?").join(", ");
-  await duckDbRun(connection, "DELETE FROM energy_quality_events WHERE project_id = ?", [projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO energy_quality_events (${QUALITY_COLUMNS.join(", ")})
-    SELECT ${QUALITY_COLUMNS.join(", ")}
-    FROM energy_source_quality_events
-    WHERE project_id = ? AND lower(source_sha256) IN (${placeholders})
-  `, [projectId, ...sourceSha256.map((value) => value.toLocaleLowerCase())]);
-};
-
-const rebuildCanonicalSourceIntervals = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-  sourceSha256: readonly string[],
-): Promise<void> => {
-  const placeholders = sourceSha256.map(() => "?").join(", ");
-  await duckDbRun(connection, "DELETE FROM energy_interval_facts WHERE project_id = ?", [projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO energy_interval_facts (${FACT_COLUMNS.join(", ")})
-    SELECT ${FACT_COLUMNS.join(", ")}
-    FROM energy_source_interval_facts
-    WHERE project_id = ? AND lower(source_sha256) IN (${placeholders})
-  `, [projectId, ...sourceSha256.map((value) => value.toLocaleLowerCase())]);
 };
 
 const writeProjectFactState = async (
@@ -1230,213 +1869,6 @@ const deleteExistingBatch = async (
   }
 };
 
-const markRawOverlapConflicts = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-  sourceSha256: readonly string[],
-): Promise<void> => {
-  const normalizedSources = sourceSha256.map((value) => value.toLocaleLowerCase());
-  const manifestPlaceholders = normalizedSources.map(() => "?").join(", ");
-  await duckDbRun(connection, `
-    UPDATE raw_meter_readings
-    SET is_overlap_conflict = FALSE
-    WHERE project_id = ?
-  `, [projectId]);
-  await duckDbRun(connection, `
-    UPDATE raw_meter_readings target
-    SET is_overlap_conflict = TRUE
-    WHERE target.project_id = ?
-      AND lower(target.source_sha256) IN (${manifestPlaceholders})
-      AND target.event_time IS NOT NULL
-      AND EXISTS (
-        SELECT 1
-        FROM raw_meter_readings candidate
-        WHERE candidate.project_id = target.project_id
-          AND lower(candidate.source_sha256) IN (${manifestPlaceholders})
-          AND candidate.meter_node_id = target.meter_node_id
-          AND candidate.event_time = target.event_time
-          AND candidate.active_energy_kwh <> target.active_energy_kwh
-      )
-  `, [projectId, ...normalizedSources, ...normalizedSources]);
-};
-
-const assertNoAmbiguousOverlapConflicts = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-): Promise<void> => {
-  const normalized = await duckDbGet(connection, `
-    WITH sourced AS (
-      SELECT *, MAX(event_time) OVER (
-        PARTITION BY project_id, meter_node_id, source_sha256
-      ) AS source_coverage_end
-      FROM normalized_meter_readings
-      WHERE project_id = ?
-    )
-    SELECT COUNT(*) AS ambiguous_count
-    FROM sourced left_source
-    JOIN sourced right_source
-      ON right_source.project_id = left_source.project_id
-      AND right_source.meter_node_id = left_source.meter_node_id
-      AND right_source.event_time = left_source.event_time
-      AND right_source.source_sha256 > left_source.source_sha256
-      AND right_source.source_coverage_end = left_source.source_coverage_end
-      AND right_source.active_energy_kwh IS DISTINCT FROM left_source.active_energy_kwh
-  `, [projectId]);
-  const intervals = await duckDbGet(connection, `
-    WITH sourced AS (
-      SELECT *, MAX(interval_end) OVER (
-        PARTITION BY project_id, meter_node_id, source_sha256
-      ) AS source_coverage_end
-      FROM energy_interval_facts
-      WHERE project_id = ?
-    )
-    SELECT COUNT(*) AS ambiguous_count
-    FROM sourced left_source
-    JOIN sourced right_source
-      ON right_source.project_id = left_source.project_id
-      AND right_source.meter_node_id = left_source.meter_node_id
-      AND right_source.interval_start = left_source.interval_start
-      AND right_source.source_sha256 > left_source.source_sha256
-      AND right_source.source_coverage_end = left_source.source_coverage_end
-      AND (
-        right_source.interval_end IS DISTINCT FROM left_source.interval_end
-        OR right_source.usage_kwh IS DISTINCT FROM left_source.usage_kwh
-        OR right_source.quality_status IS DISTINCT FROM left_source.quality_status
-      )
-  `, [projectId]);
-  if (Number(normalized.ambiguous_count ?? 0) > 0
-    || Number(intervals.ambiguous_count ?? 0) > 0) {
-    throw new Error("ENERGYIQ_OVERLAP_CONFLICT_AMBIGUOUS");
-  }
-};
-
-const deduplicateCanonicalRows = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-): Promise<void> => {
-  await replaceProjectRowsWithPreferredSource(connection, {
-    table: "normalized_meter_readings",
-    columns: NORMALIZED_COLUMNS,
-    projectId,
-    timestampColumn: "event_time",
-  });
-  await replaceProjectRowsWithPreferredSource(connection, {
-    table: "energy_interval_facts",
-    columns: FACT_COLUMNS,
-    projectId,
-    timestampColumn: "interval_start",
-    coverageColumn: "interval_end",
-  });
-};
-
-const rebuildProjectCumulativeIntervals = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-  timezone: string,
-): Promise<void> => {
-  await duckDbRun(connection, `
-    CREATE OR REPLACE TEMP TABLE canonical_cumulative_pairs AS
-    WITH ordered_readings AS (
-      SELECT *,
-        LAG(event_time) OVER series_order AS previous_event_time,
-        LAG(active_energy_kwh) OVER series_order AS previous_active_energy_kwh
-      FROM normalized_meter_readings
-      WHERE project_id = ? AND source_reading_kind = 'cumulative_energy'
-      WINDOW series_order AS (
-        PARTITION BY project_id, resource, meter_node_id
-        ORDER BY event_time
-      )
-    ), adjacent_pairs_unclassified AS (
-      SELECT *,
-        date_diff('millisecond', previous_event_time, event_time) / 60000.0 AS elapsed_minutes,
-        active_energy_kwh - previous_active_energy_kwh AS raw_delta_kwh
-      FROM ordered_readings
-      WHERE previous_event_time IS NOT NULL
-    ), adjacent_pairs AS (
-      SELECT *, median(elapsed_minutes) OVER (
-        PARTITION BY project_id, resource, meter_node_id
-      ) AS typical_elapsed_minutes
-      FROM adjacent_pairs_unclassified
-    )
-    SELECT *, CASE
-      WHEN raw_delta_kwh < 0 THEN 'negative_delta'
-      WHEN elapsed_minutes > typical_elapsed_minutes + greatest(0.1, typical_elapsed_minutes * 0.01) THEN 'gap'
-      WHEN elapsed_minutes < typical_elapsed_minutes - greatest(0.1, typical_elapsed_minutes * 0.01) THEN 'irregular_interval'
-      ELSE 'ok'
-    END AS quality_status
-    FROM adjacent_pairs
-  `, [projectId]);
-
-  await duckDbRun(connection, `
-    DELETE FROM energy_interval_facts
-    WHERE project_id = ? AND source_reading_kind = 'cumulative_energy'
-  `, [projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO energy_interval_facts (${FACT_COLUMNS.join(", ")})
-    SELECT
-      workspace_id, project_id, import_batch_id, resource, meter_node_id, scope_id,
-      level_node_id AS parent_node_id, level_node_id, device_name,
-      category AS appliance, device_name AS circuit_name, category, meter_role,
-      'cumulative_energy' AS source_reading_kind,
-      previous_event_time AS interval_start, event_time AS interval_end, elapsed_minutes,
-      active_energy_kwh, previous_active_energy_kwh, raw_delta_kwh,
-      CASE WHEN quality_status IN ('ok', 'gap') THEN raw_delta_kwh ELSE NULL END AS usage_kwh,
-      CASE WHEN quality_status IN ('ok', 'gap') THEN raw_delta_kwh / (elapsed_minutes / 60.0) ELSE NULL END AS average_kw,
-      quality_status,
-      CAST(timezone(?, previous_event_time) AS DATE) AS local_date,
-      CAST(date_part('hour', timezone(?, previous_event_time)) AS INTEGER) AS local_hour,
-      CASE WHEN date_part('isodow', timezone(?, previous_event_time)) IN (6, 7)
-        THEN 'weekend' ELSE 'weekday' END AS day_type,
-      NULL AS is_operating,
-      source_file, source_sha256
-    FROM canonical_cumulative_pairs
-  `, [timezone, timezone, timezone]);
-};
-
-const rebuildProjectCumulativeQualityEvents = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-): Promise<void> => {
-  await duckDbRun(connection, `
-    DELETE FROM energy_quality_events
-    WHERE project_id = ?
-      AND source_reading_kind = 'cumulative_energy'
-      AND code IN ('boundary', 'gap', 'irregular_interval', 'negative_delta')
-  `, [projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO energy_quality_events (${QUALITY_COLUMNS.join(", ")})
-    WITH ranked_readings AS (
-      SELECT *, ROW_NUMBER() OVER (
-        PARTITION BY project_id, resource, meter_node_id
-        ORDER BY event_time
-      ) AS reading_rank
-      FROM normalized_meter_readings
-      WHERE project_id = ? AND source_reading_kind = 'cumulative_energy'
-    )
-    SELECT
-      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
-      'boundary' AS code, 'warning' AS severity,
-      json_object('reason', 'No previous canonical cumulative reading exists in this Project.') AS details_json,
-      'cumulative_energy' AS source_reading_kind,
-      source_sha256
-    FROM ranked_readings
-    WHERE reading_rank = 1
-  `, [projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO energy_quality_events (${QUALITY_COLUMNS.join(", ")})
-    SELECT
-      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
-      quality_status AS code,
-      CASE WHEN quality_status = 'negative_delta' THEN 'error' ELSE 'warning' END AS severity,
-      json_object('elapsedMinutes', elapsed_minutes, 'rawDeltaKwh', raw_delta_kwh) AS details_json,
-      'cumulative_energy' AS source_reading_kind,
-      source_sha256
-    FROM canonical_cumulative_pairs
-    WHERE quality_status <> 'ok'
-  `);
-  await duckDbRun(connection, "DROP TABLE canonical_cumulative_pairs");
-};
-
 /**
  * Tuya meters report their running total about once an hour, and only when it has moved; an idle meter can stay quiet
  * for hours. A quiet spell that ends with energy used is different: the meter was offline and its first reading back
@@ -1461,311 +1893,6 @@ export const TUYA_IDLE_CLOSING_MAX_HOURLY_PEAKS = 1.5;
 const TUYA_REPORT_SLOT_MS = 3_600_000;
 const TUYA_RATE_MIN_PAIR_MS = 600_000;
 const TUYA_RATE_MAX_PAIR_MS = 5_400_000;
-
-const rebuildProjectEventCumulativeIntervals = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-  timezone: string,
-): Promise<void> => {
-  await duckDbRun(connection, `
-    CREATE OR REPLACE TEMP TABLE canonical_event_pairs AS
-    WITH ordered_readings AS (
-      SELECT *,
-        LAG(event_time) OVER series_order AS previous_event_time,
-        LAG(active_energy_kwh) OVER series_order AS previous_active_energy_kwh
-      FROM normalized_meter_readings
-      WHERE project_id = ? AND source_reading_kind = 'cumulative_energy_event'
-      WINDOW series_order AS (
-        PARTITION BY project_id, resource, meter_node_id
-        ORDER BY event_time
-      )
-    ), pair_values AS (
-      SELECT *,
-        date_diff('millisecond', previous_event_time, event_time) AS elapsed_milliseconds,
-        active_energy_kwh - previous_active_energy_kwh AS raw_delta_kwh
-      FROM ordered_readings
-      WHERE previous_event_time IS NOT NULL
-    ), classified AS (
-      SELECT *,
-        elapsed_milliseconds > ${TUYA_OUTAGE_MIN_HOURS * 3_600_000}
-          AND raw_delta_kwh >= ${TUYA_OUTAGE_MIN_KWH} AS is_quiet_with_use,
-        MAX(CASE WHEN elapsed_milliseconds BETWEEN ${TUYA_RATE_MIN_PAIR_MS} AND ${TUYA_RATE_MAX_PAIR_MS} AND raw_delta_kwh > 0
-          THEN raw_delta_kwh * ${TUYA_REPORT_SLOT_MS}.0 / elapsed_milliseconds END) OVER (
-          PARTITION BY project_id, resource, meter_node_id
-        ) AS hourly_peak_kwh,
-        CAST(LEAST(${TUYA_REPORT_SLOT_MS}, COALESCE(MEDIAN(CASE WHEN elapsed_milliseconds BETWEEN 60000 AND ${TUYA_RATE_MAX_PAIR_MS}
-          THEN elapsed_milliseconds END) OVER (PARTITION BY project_id, resource, meter_node_id), ${TUYA_REPORT_SLOT_MS})) AS BIGINT) AS report_slot_ms
-      FROM pair_values
-    )
-    SELECT * EXCLUDE (is_quiet_with_use, hourly_peak_kwh),
-      COALESCE(
-        is_quiet_with_use
-          AND hourly_peak_kwh > 0
-          AND raw_delta_kwh <= ${TUYA_IDLE_CLOSING_MAX_HOURLY_PEAKS} * hourly_peak_kwh,
-        FALSE
-      ) AS is_idle_then_use,
-      COALESCE(is_quiet_with_use, FALSE)
-        AND NOT COALESCE(
-          hourly_peak_kwh > 0 AND raw_delta_kwh <= ${TUYA_IDLE_CLOSING_MAX_HOURLY_PEAKS} * hourly_peak_kwh,
-          FALSE
-        ) AS is_outage
-    FROM classified
-  `, [projectId]);
-
-  // An idle spell becomes two segments: nothing used until the meter's final report slot, then the whole delta in it.
-  await duckDbRun(connection, `
-    CREATE OR REPLACE TEMP TABLE canonical_event_segments AS
-    SELECT * FROM canonical_event_pairs WHERE NOT is_idle_then_use
-    UNION ALL BY NAME
-    SELECT * REPLACE (
-      event_time - report_slot_ms * INTERVAL '1 millisecond' AS event_time,
-      elapsed_milliseconds - report_slot_ms AS elapsed_milliseconds,
-      CAST(0 AS DOUBLE) AS raw_delta_kwh
-    ) FROM canonical_event_pairs WHERE is_idle_then_use
-    UNION ALL BY NAME
-    SELECT * REPLACE (
-      event_time - report_slot_ms * INTERVAL '1 millisecond' AS previous_event_time,
-      report_slot_ms AS elapsed_milliseconds
-    ) FROM canonical_event_pairs WHERE is_idle_then_use
-  `);
-
-  await duckDbRun(connection, `
-    CREATE OR REPLACE TEMP TABLE canonical_event_interval_contributions AS
-    SELECT
-      pairs.*,
-      grid.interval_start,
-      grid.interval_start + INTERVAL '15 minutes' AS interval_end,
-      greatest(pairs.previous_event_time, grid.interval_start) AS overlap_start,
-      least(pairs.event_time, grid.interval_start + INTERVAL '15 minutes') AS overlap_end,
-      date_diff(
-        'millisecond',
-        greatest(pairs.previous_event_time, grid.interval_start),
-        least(pairs.event_time, grid.interval_start + INTERVAL '15 minutes')
-      ) AS overlap_milliseconds
-    FROM canonical_event_segments pairs
-    CROSS JOIN LATERAL generate_series(
-      time_bucket(INTERVAL '15 minutes', pairs.previous_event_time),
-      time_bucket(INTERVAL '15 minutes', pairs.event_time - INTERVAL '1 microsecond'),
-      INTERVAL '15 minutes'
-    ) AS grid(interval_start)
-    WHERE pairs.elapsed_milliseconds > 0
-  `);
-
-  await duckDbRun(connection, `
-    DELETE FROM energy_interval_facts facts
-    WHERE facts.project_id = ?
-      AND EXISTS (
-        SELECT 1
-        FROM normalized_meter_readings readings
-        WHERE readings.project_id = facts.project_id
-          AND readings.import_batch_id = facts.import_batch_id
-          AND readings.source_reading_kind = 'cumulative_energy_event'
-      )
-  `, [projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO energy_interval_facts (${FACT_COLUMNS.join(", ")})
-    WITH aggregated AS (
-      SELECT
-        project_id, resource, meter_node_id, interval_start,
-        interval_start + INTERVAL '15 minutes' AS interval_end,
-        SUM(overlap_milliseconds) AS covered_milliseconds,
-        COUNT(*) FILTER (WHERE raw_delta_kwh < 0) AS negative_pair_count,
-        BOOL_OR(is_outage) AS estimated,
-        ARG_MAX(workspace_id, event_time) AS workspace_id,
-        ARG_MAX(import_batch_id, event_time) AS import_batch_id,
-        ARG_MAX(scope_id, event_time) AS scope_id,
-        ARG_MAX(level_node_id, event_time) AS level_node_id,
-        ARG_MAX(device_name, event_time) AS device_name,
-        ARG_MAX(category, event_time) AS category,
-        ARG_MAX(meter_role, event_time) AS meter_role,
-        ARG_MAX(source_file, event_time) AS source_file,
-        ARG_MAX(source_sha256, event_time) AS source_sha256,
-        ARG_MIN(
-          previous_active_energy_kwh + raw_delta_kwh * (
-            date_diff('millisecond', previous_event_time, overlap_start)::DOUBLE
-            / elapsed_milliseconds
-          ),
-          overlap_start
-        ) AS previous_active_energy_kwh,
-        SUM(raw_delta_kwh * (overlap_milliseconds::DOUBLE / elapsed_milliseconds)) AS usage_kwh
-      FROM canonical_event_interval_contributions
-      GROUP BY project_id, resource, meter_node_id, interval_start
-    )
-    SELECT
-      workspace_id, project_id, import_batch_id, resource, meter_node_id, scope_id,
-      level_node_id AS parent_node_id, level_node_id, device_name,
-      category AS appliance, device_name AS circuit_name, category, meter_role,
-      'interval_usage' AS source_reading_kind,
-      interval_start, interval_end, 15.0 AS elapsed_minutes,
-      previous_active_energy_kwh + usage_kwh AS active_energy_kwh,
-      previous_active_energy_kwh,
-      usage_kwh AS raw_delta_kwh,
-      usage_kwh,
-      usage_kwh * 4.0 AS average_kw,
-      CASE WHEN estimated THEN 'gap' ELSE 'ok' END AS quality_status,
-      CAST(timezone(?, interval_start) AS DATE) AS local_date,
-      CAST(date_part('hour', timezone(?, interval_start)) AS INTEGER) AS local_hour,
-      CASE WHEN date_part('isodow', timezone(?, interval_start)) IN (6, 7)
-        THEN 'weekend' ELSE 'weekday' END AS day_type,
-      NULL AS is_operating,
-      source_file, source_sha256
-    FROM aggregated
-    WHERE abs(covered_milliseconds - 900000) <= 1
-      AND negative_pair_count = 0
-      AND usage_kwh >= -0.000000001
-  `, [timezone, timezone, timezone]);
-};
-
-const rebuildProjectEventCumulativeQualityEvents = async (
-  connection: DuckDbModule.Connection,
-  projectId: string,
-): Promise<void> => {
-  await duckDbRun(connection, `
-    DELETE FROM energy_quality_events
-    WHERE project_id = ?
-      AND source_reading_kind = 'cumulative_energy_event'
-      AND code IN ('boundary', 'negative_delta', 'gap', 'tuya_event_readings_resampled')
-  `, [projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO energy_quality_events (${QUALITY_COLUMNS.join(", ")})
-    WITH ranked_readings AS (
-      SELECT *, ROW_NUMBER() OVER (
-        PARTITION BY project_id, resource, meter_node_id
-        ORDER BY event_time
-      ) AS reading_rank
-      FROM normalized_meter_readings
-      WHERE project_id = ? AND source_reading_kind = 'cumulative_energy_event'
-    )
-    SELECT
-      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
-      'boundary' AS code, 'warning' AS severity,
-      json_object('reason', 'No earlier canonical Tuya cumulative event exists in this Project.') AS details_json,
-      'cumulative_energy_event' AS source_reading_kind,
-      source_sha256
-    FROM ranked_readings
-    WHERE reading_rank = 1
-  `, [projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO energy_quality_events (${QUALITY_COLUMNS.join(", ")})
-    SELECT
-      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
-      'negative_delta' AS code, 'error' AS severity,
-      json_object(
-        'intervalStart', previous_event_time,
-        'intervalEnd', event_time,
-        'rawDeltaKwh', raw_delta_kwh
-      ) AS details_json,
-      'cumulative_energy_event' AS source_reading_kind,
-      source_sha256
-    FROM canonical_event_pairs
-    WHERE raw_delta_kwh < 0
-  `);
-  // One record per outage: when the meter went quiet, when it came back and how much it counted meanwhile.
-  await duckDbRun(connection, `
-    INSERT INTO energy_quality_events (${QUALITY_COLUMNS.join(", ")})
-    SELECT
-      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
-      'gap' AS code, 'warning' AS severity,
-      json_object(
-        'intervalStart', previous_event_time,
-        'intervalEnd', event_time,
-        'elapsedMinutes', elapsed_milliseconds / 60000.0,
-        'rawDeltaKwh', raw_delta_kwh,
-        'reason', 'offline_catch_up_estimated'
-      ) AS details_json,
-      'cumulative_energy_event' AS source_reading_kind,
-      source_sha256
-    FROM canonical_event_pairs
-    WHERE is_outage
-  `);
-  await duckDbRun(connection, `
-    INSERT INTO energy_quality_events (${QUALITY_COLUMNS.join(", ")})
-    WITH meter_summary AS (
-      SELECT
-        readings.workspace_id,
-        readings.project_id,
-        ARG_MAX(readings.import_batch_id, readings.event_time) AS import_batch_id,
-        readings.meter_node_id,
-        ARG_MAX(readings.device_name, readings.event_time) AS device_name,
-        MAX(readings.event_time) AS event_time,
-        COUNT(*) AS source_reading_count,
-        COUNT(DISTINCT readings.import_batch_id) AS source_batch_count,
-        MIN(readings.event_time) AS source_coverage_from,
-        MAX(readings.event_time) AS source_coverage_to,
-        ARG_MAX(readings.source_sha256, readings.event_time) AS source_sha256,
-        (
-          SELECT COUNT(*)
-          FROM energy_interval_facts facts
-          WHERE facts.project_id = readings.project_id
-            AND facts.meter_node_id = readings.meter_node_id
-            AND facts.source_reading_kind = 'interval_usage'
-        ) AS emitted_interval_count
-      FROM normalized_meter_readings readings
-      WHERE readings.project_id = ?
-        AND readings.source_reading_kind = 'cumulative_energy_event'
-      GROUP BY readings.workspace_id, readings.project_id, readings.meter_node_id
-    )
-    SELECT
-      workspace_id, project_id, import_batch_id, meter_node_id, device_name, event_time,
-      'tuya_event_readings_resampled' AS code, 'warning' AS severity,
-      json_object(
-        'method', 'piecewise_linear_cumulative_interpolation',
-        'targetIntervalMinutes', 15,
-        'sourceReadingCount', source_reading_count,
-        'sourceBatchCount', source_batch_count,
-        'emittedIntervalCount', emitted_interval_count,
-        'sourceCoverageFrom', source_coverage_from,
-        'sourceCoverageTo', source_coverage_to,
-        'partialBoundaryIntervalsExcluded', true
-      ) AS details_json,
-      'cumulative_energy_event' AS source_reading_kind,
-      source_sha256
-    FROM meter_summary
-  `, [projectId]);
-  await duckDbRun(connection, "DROP TABLE canonical_event_interval_contributions");
-  await duckDbRun(connection, "DROP TABLE IF EXISTS canonical_event_segments");
-  await duckDbRun(connection, "DROP TABLE canonical_event_pairs");
-};
-
-const replaceProjectRowsWithPreferredSource = async (
-  connection: DuckDbModule.Connection,
-  input: {
-    table: string;
-    columns: readonly string[];
-    projectId: string;
-    timestampColumn: string;
-    coverageColumn?: string;
-  },
-): Promise<void> => {
-  const tempTable = `preferred_${input.table}`;
-  const coverageColumn = input.coverageColumn ?? input.timestampColumn;
-  await duckDbRun(connection, `
-    CREATE OR REPLACE TEMP TABLE ${tempTable} AS
-    WITH ranked_sources AS (
-      SELECT *,
-        MAX(${coverageColumn}) OVER (
-          PARTITION BY project_id, meter_node_id, source_sha256
-        ) AS source_coverage_end
-      FROM ${input.table}
-      WHERE project_id = ?
-    ), ranked_rows AS (
-      SELECT *, ROW_NUMBER() OVER (
-        PARTITION BY project_id, meter_node_id, ${input.timestampColumn}
-        ORDER BY source_coverage_end DESC, source_file DESC, COALESCE(import_batch_id, '') DESC
-      ) AS source_rank
-      FROM ranked_sources
-    )
-    SELECT ${input.columns.join(", ")}
-    FROM ranked_rows
-    WHERE source_rank = 1
-  `, [input.projectId]);
-  await duckDbRun(connection, `DELETE FROM ${input.table} WHERE project_id = ?`, [input.projectId]);
-  await duckDbRun(connection, `
-    INSERT INTO ${input.table} (${input.columns.join(", ")})
-    SELECT ${input.columns.join(", ")} FROM ${tempTable}
-  `);
-  await duckDbRun(connection, `DROP TABLE ${tempTable}`);
-};
 
 const RAW_COLUMNS = [
   "workspace_id", "project_id", "import_batch_id", "resource", "device_name", "meter_node_id", "scope_id",
@@ -1884,6 +2011,7 @@ const requireSqlIdentifier = (value: string): void => {
 
 const normalizeDuckDbFilePath = (value: string): string => resolve(value).replaceAll("\\", "/");
 const sqlStringLiteral = (value: string): string => value.replaceAll("'", "''");
+const sqlQuoted = (value: string): string => `'${sqlStringLiteral(value)}'`;
 
 const cleanupBulkRoot = (root: string): void => {
   try {
@@ -1910,6 +2038,17 @@ const duckDbRun = async (
   connection.run(sql, ...params, (error) => error ? reject(error) : resolvePromise());
 });
 
+/**
+ * Runs SQL without a prepared statement. A prepared statement keeps its query's working memory (window partitions,
+ * hash tables) until the garbage collector frees its JavaScript object, which can be many statements later; inside
+ * the publication's long transaction that piled up until DuckDB ran out of memory. exec frees it when the statement
+ * ends. It takes no parameters and returns no rows, so the statements given to it carry escaped literals.
+ */
+const duckDbExec = async (connection: DuckDbModule.Connection, sql: string): Promise<void> =>
+  await new Promise((resolvePromise, reject) => {
+    connection.exec(sql, (error) => error ? reject(error) : resolvePromise());
+  });
+
 const duckDbClose = async (connection: DuckDbModule.Connection): Promise<void> =>
   await new Promise((resolvePromise, reject) => {
     connection.close((error) => error ? reject(error) : resolvePromise());
@@ -1923,6 +2062,16 @@ const duckDbGet = async (
   connection.all(sql, ...params, (error: DuckDbModule.DuckDbError | null, rows: DuckDbModule.TableData) => error
     ? reject(error)
     : resolvePromise((rows[0] ?? {}) as Record<string, unknown>));
+});
+
+const duckDbAll = async (
+  connection: DuckDbModule.Connection,
+  sql: string,
+  params: unknown[] = [],
+): Promise<Record<string, unknown>[]> => await new Promise((resolvePromise, reject) => {
+  connection.all(sql, ...params, (error: DuckDbModule.DuckDbError | null, rows: DuckDbModule.TableData) => error
+    ? reject(error)
+    : resolvePromise(rows as Record<string, unknown>[]));
 });
 
 const ignoreAlreadyClosed = (error: unknown): void => {

@@ -6,6 +6,8 @@ import { getDuckDbDatabase } from "./duckdb-database-cache.js";
 import { energySnapshotGuardSql } from "./energy-snapshot-guard.js";
 
 import {
+  CANONICAL_GROUP_ROW_BUDGET,
+  canonicalGroupRowBudget,
   ENERGY_FACT_WRITER_CONTRACT_VERSION,
   probeEnergyFactProjectStateForMaterialization,
   readEnergyFactMaterializationStats,
@@ -1642,5 +1644,151 @@ describe("Reading retention", () => {
       retainFrom: "three months",
       batches: [preserved(old)],
     })).rejects.toThrow("ENERGYIQ_READING_RETENTION_INVALID");
+  });
+});
+
+describe("Grouped canonical rebuild", () => {
+  const timezone = "Asia/Singapore";
+  const projectId = "project-grouped";
+  const onMeter = <T extends Pick<EnergyFactMaterializationBatchWrite, "normalizedReadings" | "intervalFacts">>(
+    batch: T,
+    meter: string,
+  ): T => ({
+    ...batch,
+    normalizedReadings: batch.normalizedReadings.map((row) => ({ ...row, meterPointId: meter, scopeId: `scope-${meter}`, sourceLabel: meter })),
+    intervalFacts: batch.intervalFacts.map((row) => ({ ...row, meterPointId: meter, scopeId: `scope-${meter}`, sourceLabel: meter })),
+  });
+  const rawReading = (batch: string, sha: string, time: string, value: number) => ({
+    workspaceId: "workspace-1",
+    projectId,
+    importBatchId: batch,
+    resource: "electricity" as const,
+    sourceLabel: "Meter A",
+    meterPointId: "meter-a",
+    scopeId: "scope-a",
+    eventTime: time,
+    activeEnergyKwh: value,
+    sourceFile: `${batch}.xlsx`,
+    sourceSha256: sha,
+    sourceRowNumber: 2,
+    isValid: true,
+    isOverlapConflict: false,
+  });
+  const preserved = (batch: EnergyFactMaterializationBatchWrite): EnergyFactMaterializationBatchWrite => ({
+    importBatchId: batch.importBatchId,
+    sourceSha256: batch.sourceSha256,
+    preserveExisting: true,
+    rawReadings: [],
+    normalizedReadings: [],
+    intervalFacts: [],
+    qualityEvents: [],
+  });
+
+  // Two cumulative files that overlap and disagree at 01:30, a Tuya meter that goes offline between files, a Tuya
+  // meter whose only file leaves the manifest, and an unmapped label with no meter.
+  const meterA1 = {
+    ...boundaryBatch({ databasePath: "", projectId, importBatchId: "grp-a1", sourceSha256: "grp-sha-a1", readings: [
+      ["2026-05-01T00:00:00.000Z", 100], ["2026-05-01T00:15:00.000Z", 100.5], ["2026-05-01T00:30:00.000Z", 101],
+      ["2026-05-01T01:30:00.000Z", 102], ["2026-05-01T01:45:00.000Z", 101.9],
+    ] }),
+    rawReadings: [rawReading("grp-a1", "grp-sha-a1", "2026-05-01T01:30:00.000Z", 102)],
+    qualityEvents: [{
+      workspaceId: "workspace-1",
+      projectId,
+      importBatchId: "grp-a1",
+      sourceLabel: "Unknown meter",
+      code: "unmapped_source_label",
+      severity: "error" as const,
+      details: { sourceRowNumber: 9 },
+      sourceReadingKind: "cumulative_energy" as const,
+    }],
+  };
+  const meterA2 = {
+    ...boundaryBatch({ databasePath: "", projectId, importBatchId: "grp-a2", sourceSha256: "grp-sha-a2", readings: [
+      ["2026-05-01T01:30:00.000Z", 102.2], ["2026-05-01T01:45:00.000Z", 102.6], ["2026-05-01T02:00:00.000Z", 103],
+    ] }),
+    rawReadings: [rawReading("grp-a2", "grp-sha-a2", "2026-05-01T01:30:00.000Z", 102.2)],
+  };
+  const meterB1 = onMeter(eventBatch({ databasePath: "", projectId, importBatchId: "grp-b1", sourceSha256: "grp-sha-b1", readings: [
+    ["2026-05-01T00:05:00.000Z", 50], ["2026-05-01T00:20:00.000Z", 50.3], ["2026-05-01T00:35:00.000Z", 50.6],
+  ] }), "meter-b");
+  const meterB2 = onMeter(eventBatch({ databasePath: "", projectId, importBatchId: "grp-b2", sourceSha256: "grp-sha-b2", readings: [
+    ["2026-05-01T04:50:00.000Z", 55], ["2026-05-01T05:05:00.000Z", 55.3],
+  ] }), "meter-b");
+  const meterC = onMeter(eventBatch({ databasePath: "", projectId, importBatchId: "grp-c", sourceSha256: "grp-sha-c", readings: [
+    ["2026-05-01T00:00:00.000Z", 10], ["2026-05-01T00:15:00.000Z", 10.2], ["2026-05-01T00:30:00.000Z", 10.4],
+  ] }), "meter-c");
+
+  const readProject = async (databasePath: string) => {
+    const rows = async (table: string) => await readRows(databasePath, `SELECT * FROM ${table} WHERE project_id = '${projectId}' ORDER BY ALL`);
+    return {
+      tables: {
+        raw: await rows("raw_meter_readings"),
+        normalized: await rows("normalized_meter_readings"),
+        intervals: await rows("energy_interval_facts"),
+        quality: await rows("energy_quality_events"),
+      },
+      state: await readEnergyFactProjectState({ databasePath, projectId }),
+    };
+  };
+
+  const publishTwoNights = async (budget: string | undefined) => {
+    const root = mkdtempSync(join(tmpdir(), "energy-grouped-"));
+    const databasePath = join(root, "energy.duckdb");
+    const previous = process.env.ENERGYIQ_CANONICAL_GROUP_ROW_BUDGET;
+    if (budget === undefined) delete process.env.ENERGYIQ_CANONICAL_GROUP_ROW_BUDGET;
+    else process.env.ENERGYIQ_CANONICAL_GROUP_ROW_BUDGET = budget;
+    try {
+      await writeEnergyFactProjectMaterialization({
+        databasePath, projectId, timezone, expectedPreviousDataSnapshotId: "unavailable",
+        snapshotFactScope: testFactScope(projectId, "grp-1", ["grp-sha-a1", "grp-sha-b1", "grp-sha-c"]),
+        batches: [projectBatch(meterA1), projectBatch(meterB1), projectBatch(meterC)],
+      });
+      // The next night: two new files, and meter C's file is no longer part of the manifest.
+      await writeEnergyFactProjectMaterialization({
+        databasePath, projectId, timezone, expectedPreviousDataSnapshotId: "grp-1",
+        snapshotFactScope: testFactScope(projectId, "grp-2", ["grp-sha-a1", "grp-sha-b1", "grp-sha-a2", "grp-sha-b2"]),
+        batches: [preserved(meterA1), preserved(meterB1), projectBatch(meterA2), projectBatch(meterB2)],
+      });
+      return await readProject(databasePath);
+    } finally {
+      if (previous === undefined) delete process.env.ENERGYIQ_CANONICAL_GROUP_ROW_BUDGET;
+      else process.env.ENERGYIQ_CANONICAL_GROUP_ROW_BUDGET = previous;
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  it("rebuilds one meter at a time with exactly the rows of a whole-Project rebuild", async () => {
+    const whole = await publishTwoNights(undefined);
+    const oneMeterAtATime = await publishTwoNights("1");
+
+    expect(oneMeterAtATime.tables).toEqual(whole.tables);
+    expect(oneMeterAtATime.state?.canonicalIntervalDigest).toBe(whole.state?.canonicalIntervalDigest);
+    expect(oneMeterAtATime.state?.canonicalIntervalCount).toBe(whole.state?.canonicalIntervalCount);
+
+    // The scenario reaches every path: the later file wins at 01:30, both disagreeing raw readings are flagged,
+    // meter A's missing hour is a gap, meter B's offline spell is an estimate, meter C's rows are gone and the
+    // unmapped label is kept.
+    const { tables } = whole;
+    expect(tables.normalized.filter((row) => row.meter_node_id === "meter-a"
+      && new Date(String(row.event_time)).toISOString() === "2026-05-01T01:30:00.000Z"))
+      .toEqual([expect.objectContaining({ import_batch_id: "grp-a2", active_energy_kwh: 102.2 })]);
+    expect(tables.raw.filter((row) => row.is_overlap_conflict === true)).toHaveLength(2);
+    expect(tables.intervals.some((row) => row.meter_node_id === "meter-b" && row.quality_status === "gap")).toBe(true);
+    expect(tables.quality.some((row) => row.meter_node_id === "meter-b" && row.code === "gap")).toBe(true);
+    expect(tables.quality.some((row) => row.meter_node_id === "meter-a" && row.code === "gap")).toBe(true);
+    for (const canonical of [tables.normalized, tables.intervals, tables.quality]) {
+      expect(canonical.some((row) => row.meter_node_id === "meter-c")).toBe(false);
+    }
+    expect(tables.quality.filter((row) => row.meter_node_id === null))
+      .toEqual([expect.objectContaining({ code: "unmapped_source_label", source_label: "Unknown meter" })]);
+  });
+
+  it("reads the group size from the environment, ignoring values that are not a positive whole number", () => {
+    expect(canonicalGroupRowBudget({})).toBe(CANONICAL_GROUP_ROW_BUDGET);
+    expect(canonicalGroupRowBudget({ ENERGYIQ_CANONICAL_GROUP_ROW_BUDGET: "50000" })).toBe(50_000);
+    for (const value of ["0", "-5", "1.5", "lots", ""]) {
+      expect(canonicalGroupRowBudget({ ENERGYIQ_CANONICAL_GROUP_ROW_BUDGET: value })).toBe(CANONICAL_GROUP_ROW_BUDGET);
+    }
   });
 });
