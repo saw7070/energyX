@@ -177,6 +177,23 @@ describe("calculateBilling", () => {
     expect(result.bills[0]!.roomKwh.offPeak).toBe(28 * 5 + 30);
   });
 
+  it("handles a large site (2,000 rooms, 4,000 tenants, shared areas) quickly", () => {
+    const rooms = Array.from({ length: 2_000 }, (_, index) => ({ id: `r${index}`, name: `Room ${index}`, beds: 2, meterIds: [`m${index}`] }));
+    const tenants = rooms.flatMap((room) => [
+      { id: `${room.id}-a`, name: "A", roomId: room.id, beds: 1, moveIn: "2026-01-01" },
+      { id: `${room.id}-b`, name: "B", roomId: room.id, beds: 1, moveIn: "2026-01-01", moveOut: "2026-11-20" },
+    ]);
+    const commonAreas = Array.from({ length: 100 }, (_, index) => ({
+      id: `k${index}`, name: `Kitchen ${index}`, meterIds: [`k${index}`], roomIds: rooms.slice(index * 20, index * 20 + 20).map((room) => room.id), split: "per_bed" as const,
+    }));
+    const use = dailyUse(Object.fromEntries([...rooms.map((room) => [room.meterIds[0]!, 2]), ...commonAreas.map((area) => [area.meterIds[0]!, 4])]));
+    const started = performance.now();
+    const result = calculateBilling(base({ rooms, commonAreas, tenants, use }));
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(result.bills).toHaveLength(4_000);
+    expect(result.totalBilledKwh).toBeCloseTo(result.totalMeteredKwh, 3);
+  });
+
   it("leaves out tenants who did not live there in the period, and refuses bad input", () => {
     const rooms = [{ id: "r1", name: "Room 1", beds: 1, meterIds: ["m1"] }];
     const result = calculateBilling(base({

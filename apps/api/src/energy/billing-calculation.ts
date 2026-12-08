@@ -150,11 +150,14 @@ export const calculateBilling = (input: BillingInput): BillingResult => {
   let totalMeteredKwh = 0;
 
   for (const date of dates) {
-    const living = input.tenants.filter((tenant) => livesOn(tenant, date));
+    const livingByRoom = new Map<string, BillingTenant[]>();
+    for (const tenant of input.tenants) {
+      if (livesOn(tenant, date)) livingByRoom.set(tenant.roomId, [...(livingByRoom.get(tenant.roomId) ?? []), tenant]);
+    }
     for (const room of input.rooms) {
       const use = metersUse(input.use, room.meterIds, date);
       totalMeteredKwh += use.peak + use.offPeak;
-      const occupants = living.filter((tenant) => tenant.roomId === room.id);
+      const occupants = livingByRoom.get(room.id) ?? [];
       const beds = occupants.reduce((sum, tenant) => sum + tenant.beds, 0);
       if (beds === 0) {
         addUnbilled("room", room.id, room.name, use.peak + use.offPeak);
@@ -165,7 +168,7 @@ export const calculateBilling = (input: BillingInput): BillingResult => {
     for (const area of input.commonAreas) {
       const use = metersUse(input.use, area.meterIds, date);
       totalMeteredKwh += use.peak + use.offPeak;
-      const occupants = living.filter((tenant) => area.roomIds.includes(tenant.roomId));
+      const occupants = area.roomIds.flatMap((roomId) => livingByRoom.get(roomId) ?? []);
       if (occupants.length === 0) {
         addUnbilled("common_area", area.id, area.name, use.peak + use.offPeak);
         continue;
