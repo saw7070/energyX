@@ -74,7 +74,7 @@ describe("Keep meter readings for (Team API)", () => {
       expect(metadata.energyIq.readingRetention.get(organisation.id)).toBeUndefined();
 
       expect(await call(context, "GET")).toMatchObject({ status: 200, body: { data: { months: null, canChange: true } } });
-      expect((await call(context, "PUT", { months: 6 })).status).toBe(400);
+      expect((await call(context, "PUT", { months: 9 })).status).toBe(400);
       expect((await call(context, "PUT", {})).status).toBe(400);
       expect(await call(context, "PUT", { months: 3 })).toMatchObject({ status: 200, body: { data: { months: 3, canChange: true } } });
       expect(metadata.energyIq.readingRetention.get(organisation.id)).toBe(3);
