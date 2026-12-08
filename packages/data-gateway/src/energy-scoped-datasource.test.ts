@@ -18,6 +18,8 @@ import {
   readEnergyScopedActionIntervals,
   readEnergyAnalysisEligibleCoverage,
   readEnergyMeterIntervalCoverage,
+  readEnergyMeterDailyUse,
+  energyPeakWindowSql,
   readEnergyCurrentOverviewPeriod,
   readEnergyFactCoverage,
   readEnergyReportingCoverage,
@@ -98,6 +100,49 @@ describe("Energy scoped datasource Snapshot guard", () => {
     } finally {
       fixture.close();
     }
+  });
+
+  it("reads each meter's use per local date, with the part inside the peak hours and whether any was estimated", async () => {
+    const fixture = await createCoverageFixture([
+      // Friday 1 May, 08:00 and 21:45 in Singapore: inside the weekday peak hours.
+      { start: "2026-05-01T00:00:00.000Z", qualityStatus: "ok", localDate: "2026-05-01" },
+      { start: "2026-05-01T13:45:00.000Z", qualityStatus: "ok", localDate: "2026-05-01" },
+      // 22:00: off-peak, and estimated.
+      { start: "2026-05-01T14:00:00.000Z", qualityStatus: "gap", localDate: "2026-05-01" },
+      // Saturday: off-peak all day; a rejected interval does not count.
+      { start: "2026-05-02T02:00:00.000Z", qualityStatus: "ok", localDate: "2026-05-02" },
+      { start: "2026-05-02T02:15:00.000Z", qualityStatus: "negative_delta", localDate: "2026-05-02" },
+      // After the period.
+      { start: "2026-05-03T02:00:00.000Z", qualityStatus: "ok", localDate: "2026-05-03" },
+    ]);
+    try {
+      const weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday"] as const;
+      const rows = await readEnergyMeterDailyUse({
+        ...fixture.input,
+        meterPointIds: ["meter-a"],
+        fromDate: "2026-05-01",
+        toDate: "2026-05-02",
+        timezone: "Asia/Singapore",
+        peakWindows: [{ days: [...weekdays], from: "08:00", to: "22:00" }],
+      });
+      expect(rows).toEqual([
+        { meterPointId: "meter-a", localDate: "2026-05-01", usageKwh: 3, peakKwh: 2, estimated: true },
+        { meterPointId: "meter-a", localDate: "2026-05-02", usageKwh: 1, peakKwh: 0, estimated: false },
+      ]);
+      const flat = await readEnergyMeterDailyUse({ ...fixture.input, meterPointIds: ["meter-a"], fromDate: "2026-05-01", toDate: "2026-05-01", timezone: "Asia/Singapore" });
+      expect(flat).toEqual([{ meterPointId: "meter-a", localDate: "2026-05-01", usageKwh: 3, peakKwh: 0, estimated: true }]);
+      await expect(readEnergyMeterDailyUse({ ...fixture.input, meterPointIds: [], fromDate: "2026-05-01", toDate: "2026-05-02", timezone: "Asia/Singapore" })).resolves.toEqual([]);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("builds peak-hour SQL for windows that run past midnight into the next day", () => {
+    expect(energyPeakWindowSql([], "t")).toBe("FALSE");
+    const sql = energyPeakWindowSql([{ days: ["sunday"], from: "22:00", to: "07:00" }], "t");
+    expect(sql).toContain("date_part('isodow', t) = 7 AND (date_part('hour', t) * 60 + date_part('minute', t)) >= 1320");
+    expect(sql).toContain("date_part('isodow', t) = 1 AND (date_part('hour', t) * 60 + date_part('minute', t)) < 420");
+    expect(() => energyPeakWindowSql([{ days: ["monday"], from: "8am", to: "22:00" }], "t")).toThrow("ENERGYIQ_PEAK_WINDOW_INVALID");
   });
 
   it("derives analysis-eligible coverage only from valid facts when quality events coexist", async () => {
@@ -1278,7 +1323,7 @@ const queryDuckDbSql = async (
 };
 
 const createCoverageFixture = async (
-  facts: Array<{ start: string; qualityStatus: string }>,
+  facts: Array<{ start: string; qualityStatus: string; localDate?: string }>,
   qualityEvents: EnergyFactMaterializationBatchWrite["qualityEvents"] = [],
 ) => {
   const root = mkdtempSync(join(tmpdir(), "energy-analysis-eligible-coverage-"));
@@ -1301,9 +1346,10 @@ const createCoverageFixture = async (
     snapshotFactScope: prepared.fact_scope,
     batches: [{
       ...projectBatch(factWrite("batch-a", "sha-a", facts[0]?.start ?? "2026-05-01T00:00:00.000Z")),
-      intervalFacts: facts.map(({ start, qualityStatus }) => ({
+      intervalFacts: facts.map(({ start, qualityStatus, localDate }) => ({
         ...factWrite("batch-a", "sha-a", start).intervalFacts[0]!,
         qualityStatus,
+        ...(localDate ? { localDate } : {}),
       })),
       qualityEvents,
     }],

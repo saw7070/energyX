@@ -412,6 +412,11 @@ export const handleEnergyApiRequest = async (
       const response = await handlePortfolioApi(request, segments, context, user, { readJsonBody });
       if (response) return response;
     }
+    if (segments[0] === "projects" && segments[2] === "billing") {
+      const { handleBillingApi } = await import("./energy-billing-api.js");
+      const response = await handleBillingApi(request, segments, context, user, { readJsonBody });
+      if (response) return response;
+    }
     if (segments[0] === "projects" && segments[2] === "meter-alerts") {
       const { handleMeterAlertsApi } = await import("./energy-meter-alerts-api.js");
       const response = await handleMeterAlertsApi(request, segments, context, user, { readJsonBody });

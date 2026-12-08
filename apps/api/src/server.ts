@@ -229,6 +229,7 @@ import type { EnergyTuyaPostMaterialization } from "./energy/energy-tuya-sync-ru
 import { createEnergyAlertEmailer } from "./energy/energy-alert-emails.js";
 import { assertAiAllowed, finishAiRequest, recordAiRequest } from "./energy/energy-ai-governance.js";
 import { createEnergyReportDeliveryWorker } from "./energy/energy-report-delivery.js";
+import { createEnergyBillingWorker } from "./energy/energy-billing-worker.js";
 import { createEnergyTargetsMonitor } from "./energy/energy-targets-monitor.js";
 import { createAuditRetentionJob } from "./energy/energy-audit-log.js";
 import { attachAuditMirror } from "./audit-mirror.js";
@@ -1533,6 +1534,9 @@ export const createServer = async (options: CreateServerOptions = {}): Promise<S
   targetsMonitor.start();
   const reportEmails = createEnergyReportDeliveryWorker({ metadataStore });
   reportEmails.start();
+  // Last month's tenant invoices on the 1st, for sites that ask for it; off with ENERGYIQ_BILLING_DRAFTS_ENABLED=false.
+  const billingDrafts = createEnergyBillingWorker({ metadataStore, fallbackReaderUserId: tuyaSyncActorUserId });
+  billingDrafts.start();
   auditRetention.start();
   reportService?.start();
   void observability.checkAtStartup().catch(() => undefined);
@@ -1548,6 +1552,7 @@ export const createServer = async (options: CreateServerOptions = {}): Promise<S
       alertEmailer.stop();
       targetsMonitor.stop();
       reportEmails.stop();
+      billingDrafts.stop();
       auditRetention.stop();
       detachAuditMirror();
       registerEnergyLiveConnectionScheduler(undefined);

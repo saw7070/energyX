@@ -56,6 +56,7 @@ import { initializeEnergyIqLiveConnectorSchema } from "./energyiq-live-connector
 import { initializeEnergyIqReadingRetentionSchema } from "./energyiq-reading-retention-store.js";
 import { ENERGYIQ_ORGANISATION_ADMIN_ROLE_ID, initializeEnergyIqAccessRoleSchema, upgradeSeededOrganisationAdminRole } from "./energyiq-access-role-store.js";
 import { initializeEnergyIqSavingsChecksSchema, initializeEnergyIqTargetsSchema, migrateEnergyIqTargetsPeakDemand } from "./energyiq-targets-store.js";
+import { initializeEnergyIqBillingSchema } from "./energyiq-billing-store.js";
 import { addEnergyIqAiUsageCacheColumns, initializeEnergyIqAiGovernanceSchema } from "./energyiq-ai-governance-store.js";
 import { initializeOrganisationIdentitySchema, OrganisationIdentityStore } from "./organisation-identity-store.js";
 import { AuthTwoStepStore, initializeAuthTwoStepSchema } from "./auth-two-step-store.js";
@@ -77,6 +78,7 @@ export * from "./auth-audit-chain.js";
 export * from "./energyiq-store.js";
 export * from "./energyiq-carbon.js";
 export * from "./energyiq-targets-store.js";
+export * from "./energyiq-billing-store.js";
 export * from "./energyiq-ai-governance-store.js";
 export * from "./auth-two-step-store.js";
 export * from "./energyiq-reading-retention-store.js";
@@ -4910,6 +4912,15 @@ const runMigrations = (db: DatabaseSync): void => {
     "Count AI input read from and written to the prompt cache apart from full-price input",
     () => {
       addEnergyIqAiUsageCacheColumns(db);
+    },
+    { atomic: true },
+  );
+  runSchemaMigration(
+    db,
+    "0061_energyiq_tenant_billing",
+    "Add tenant billing: settings, rooms, common areas, tenants, invoices and monthly runs",
+    () => {
+      initializeEnergyIqBillingSchema(db);
     },
     { atomic: true },
   );
