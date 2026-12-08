@@ -18,6 +18,7 @@ import { EnergyIqLiveConnectorStore } from "./energyiq-live-connector-store.js";
 import { EnergyIqReadingRetentionStore } from "./energyiq-reading-retention-store.js";
 import { EnergyIqAccessRoleStore } from "./energyiq-access-role-store.js";
 import { EnergyIqTargetsStore } from "./energyiq-targets-store.js";
+import { EnergyIqBillingStore } from "./energyiq-billing-store.js";
 import { EnergyIqAiGovernanceStore } from "./energyiq-ai-governance-store.js";
 
 import {
@@ -354,6 +355,7 @@ export class EnergyIqStore {
   readonly readingRetention: EnergyIqReadingRetentionStore;
   readonly roles: EnergyIqAccessRoleStore;
   readonly targets: EnergyIqTargetsStore;
+  readonly billing: EnergyIqBillingStore;
   readonly ai: EnergyIqAiGovernanceStore;
 
   constructor(private readonly db: DatabaseSync) {
@@ -375,6 +377,7 @@ export class EnergyIqStore {
     this.readingRetention = new EnergyIqReadingRetentionStore(db);
     this.roles = new EnergyIqAccessRoleStore(db);
     this.targets = new EnergyIqTargetsStore(db);
+    this.billing = new EnergyIqBillingStore(db);
     this.ai = new EnergyIqAiGovernanceStore(db);
   }
 

@@ -600,6 +600,127 @@ export const readEnergyMeterIntervalCoverage = async (input: {
   }
 };
 
+/** A stretch of peak hours in local time on the given weekdays; `to` before `from` runs past midnight. */
+export type EnergyPeakWindow = {
+  days: Array<"monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday">;
+  from: string;
+  to: string;
+};
+
+/** One meter's use on one local date, as tenant billing reads it. */
+export type EnergyMeterDailyUse = {
+  meterPointId: string;
+  localDate: string;
+  usageKwh: number;
+  /** The part of usageKwh inside the peak windows (0 without any). */
+  peakKwh: number;
+  /** Some of the day's use is energy counted while the meter was offline, spread as an estimate. */
+  estimated: boolean;
+};
+
+/**
+ * Each meter's use per local date (inclusive dates), counted the same way as the site's daily totals: real readings
+ * and offline catch-up estimates. With peak windows, the use of the intervals that start inside them is also given.
+ * A meter with no readings on a date has no row for it.
+ */
+export const readEnergyMeterDailyUse = async (input: {
+  metadataStore: MetadataStore;
+  workspaceId: string;
+  projectId: string;
+  dataSnapshotId: string;
+  resource: "electricity" | "water";
+  meterPointIds: readonly string[];
+  fromDate: string;
+  toDate: string;
+  timezone: string;
+  peakWindows?: readonly EnergyPeakWindow[];
+  databasePath?: string;
+}): Promise<EnergyMeterDailyUse[]> => {
+  const dates = /^\d{4}-\d{2}-\d{2}$/u;
+  if (!dates.test(input.fromDate) || !dates.test(input.toDate)) throw new Error("ENERGYIQ_METER_DAILY_USE_DATE_INVALID");
+  if (!input.meterPointIds.length || input.toDate < input.fromDate) return [];
+  const databasePath = input.databasePath
+    ? input.databasePath === ":memory:" ? input.databasePath : resolve(input.databasePath)
+    : resolveEnergyFactStorePath(input.workspaceId);
+  if (databasePath !== ":memory:" && !existsSync(databasePath)) {
+    throw new Error("ENERGYIQ_SNAPSHOT_FACTS_UNAVAILABLE");
+  }
+  const factScope = await resolveValidatedSnapshotFactScope({
+    metadataStore: input.metadataStore,
+    workspaceId: input.workspaceId,
+    projectId: input.projectId,
+    dataSnapshotId: input.dataSnapshotId,
+    databasePath,
+  });
+  const peak = energyPeakWindowSql(input.peakWindows ?? [], "local_start");
+  const database = await getDuckDbDatabase(databasePath);
+  const connection = database.connect();
+  try {
+    const rows = await duckDbAll(connection, `
+      WITH snapshot_guard AS MATERIALIZED (
+        SELECT ${snapshotGuardSql(factScope)} AS snapshot_valid
+      ), facts AS (
+        SELECT meter_node_id, local_date, usage_kwh, quality_status,
+          timezone(${sqlLiteral(input.timezone)}, interval_start) AS local_start
+        FROM snapshot_guard
+        CROSS JOIN energy_interval_facts
+        WHERE snapshot_guard.snapshot_valid
+          AND workspace_id = ${sqlLiteral(input.workspaceId)}
+          AND project_id = ${sqlLiteral(input.projectId)}
+          AND resource = ${sqlLiteral(input.resource)}
+          AND source_reading_kind IN ('cumulative_energy', 'interval_usage')
+          AND lower(source_sha256) IN (${factScope.sourceSha256.map(sqlLiteral).join(", ")})
+          AND meter_node_id IN (${input.meterPointIds.map(sqlLiteral).join(", ")})
+          AND local_date BETWEEN CAST(${sqlLiteral(input.fromDate)} AS DATE) AND CAST(${sqlLiteral(input.toDate)} AS DATE)
+          AND quality_status IN ('ok', 'gap')
+      )
+      SELECT meter_node_id, CAST(local_date AS VARCHAR) AS local_date,
+        COALESCE(SUM(usage_kwh), 0) AS usage_kwh,
+        COALESCE(SUM(usage_kwh) FILTER (WHERE ${peak}), 0) AS peak_kwh,
+        BOOL_OR(quality_status = 'gap') AS estimated
+      FROM facts
+      GROUP BY meter_node_id, local_date
+      ORDER BY meter_node_id, local_date
+    `);
+    return rows.map((row) => ({
+      meterPointId: String(row.meter_node_id),
+      localDate: String(row.local_date),
+      usageKwh: numericValue(row.usage_kwh) ?? 0,
+      peakKwh: numericValue(row.peak_kwh) ?? 0,
+      estimated: row.estimated === true,
+    }));
+  } finally {
+    await duckDbClose(connection).catch(ignoreAlreadyClosed);
+  }
+};
+
+const ENERGY_ISO_WEEKDAY = { monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6, sunday: 7 } as const;
+
+/** SQL that is true when a local timestamp falls inside any of the windows (FALSE when there are none). */
+export const energyPeakWindowSql = (windows: readonly EnergyPeakWindow[], column: string): string => {
+  const minutes = (value: string): number => {
+    const match = /^(\d{2}):(\d{2})$/u.exec(value);
+    const total = match ? Number(match[1]) * 60 + Number(match[2]) : Number.NaN;
+    if (!Number.isInteger(total) || total < 0 || total > 1440) throw new Error("ENERGYIQ_PEAK_WINDOW_INVALID");
+    return total;
+  };
+  const minuteOfDay = `(date_part('hour', ${column}) * 60 + date_part('minute', ${column}))`;
+  const weekday = `date_part('isodow', ${column})`;
+  const parts = windows.flatMap((window) => {
+    const from = minutes(window.from);
+    const to = minutes(window.to);
+    return window.days.flatMap((day) => {
+      const iso = ENERGY_ISO_WEEKDAY[day];
+      if (!iso) throw new Error("ENERGYIQ_PEAK_WINDOW_INVALID");
+      if (to > from) return [`(${weekday} = ${iso} AND ${minuteOfDay} >= ${from} AND ${minuteOfDay} < ${to})`];
+      if (to === from) return [];
+      const next = iso === 7 ? 1 : iso + 1;
+      return [`(${weekday} = ${iso} AND ${minuteOfDay} >= ${from})`, ...(to > 0 ? [`(${weekday} = ${next} AND ${minuteOfDay} < ${to})`] : [])];
+    });
+  });
+  return parts.length ? `(${parts.join(" OR ")})` : "FALSE";
+};
+
 export const readEnergyCurrentOverviewPeriod = async (input: {
   metadataStore: MetadataStore;
   workspaceId: string;

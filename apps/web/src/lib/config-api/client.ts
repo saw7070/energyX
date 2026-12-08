@@ -111,6 +111,15 @@ import type {
   WorkspaceConfigDto,
 } from "./types";
 import { ConfigApiError as ConfigApiErrorClass } from "./types";
+import type {
+  EnergyBillingCommonAreaInputDto,
+  EnergyBillingInvoiceDto,
+  EnergyBillingMonthDto,
+  EnergyBillingOverviewDto,
+  EnergyBillingRoomInputDto,
+  EnergyBillingSettingsInputDto,
+  EnergyBillingTenantInputDto,
+} from "./billing-types";
 import { leaveForSignIn } from "./session-ended";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8787";
@@ -400,6 +409,47 @@ export const configApi = {
   },
   updateEnergyProjectTargets(projectId: string, body: EnergyProjectTargetsInputDto): Promise<EnergyProjectTargetsDto> {
     return requestEnvelope<EnergyProjectTargetsDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/targets`, { method: "PUT", body: JSON.stringify(body) });
+  },
+  /** Facility → Billing: tenants, rooms, common areas, settings and the months with invoices. */
+  getEnergyBilling(projectId: string): Promise<EnergyBillingOverviewDto> {
+    return requestEnvelope<EnergyBillingOverviewDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing`);
+  },
+  saveEnergyBillingSettings(projectId: string, body: EnergyBillingSettingsInputDto): Promise<EnergyBillingOverviewDto> {
+    return requestEnvelope<EnergyBillingOverviewDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/settings`, { method: "PUT", body: JSON.stringify(body) });
+  },
+  saveEnergyBillingItem(
+    projectId: string,
+    kind: "rooms" | "common-areas" | "tenants",
+    body: EnergyBillingRoomInputDto | EnergyBillingCommonAreaInputDto | EnergyBillingTenantInputDto,
+    itemId?: string,
+  ): Promise<EnergyBillingOverviewDto> {
+    const base = `/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/${kind}`;
+    return requestEnvelope<EnergyBillingOverviewDto>(itemId ? `${base}/${encodeURIComponent(itemId)}` : base, { method: itemId ? "PUT" : "POST", body: JSON.stringify(body) });
+  },
+  deleteEnergyBillingItem(projectId: string, kind: "rooms" | "common-areas" | "tenants", itemId: string): Promise<EnergyBillingOverviewDto> {
+    return requestEnvelope<EnergyBillingOverviewDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/${kind}/${encodeURIComponent(itemId)}`, { method: "DELETE" });
+  },
+  getEnergyBillingMonth(projectId: string, month: string): Promise<EnergyBillingMonthDto> {
+    return requestEnvelope<EnergyBillingMonthDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/months/${encodeURIComponent(month)}`);
+  },
+  prepareEnergyBillingMonth(projectId: string, month: string): Promise<EnergyBillingMonthDto> {
+    return requestEnvelope<EnergyBillingMonthDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/months/${encodeURIComponent(month)}/prepare`, { method: "POST" });
+  },
+  issueEnergyBillingInvoices(projectId: string, month: string, invoiceIds?: string[]): Promise<{ invoices: EnergyBillingInvoiceDto[] }> {
+    return requestEnvelope<{ invoices: EnergyBillingInvoiceDto[] }>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/months/${encodeURIComponent(month)}/issue`, { method: "POST", body: JSON.stringify(invoiceIds ? { invoiceIds } : {}) });
+  },
+  voidEnergyBillingInvoice(projectId: string, invoiceId: string): Promise<{ invoices: EnergyBillingInvoiceDto[] }> {
+    return requestEnvelope<{ invoices: EnergyBillingInvoiceDto[] }>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/invoices/${encodeURIComponent(invoiceId)}/void`, { method: "POST" });
+  },
+  /** One invoice, or a month's issued invoices (with drafts when asked), as a PDF. */
+  async downloadEnergyBillingPdf(projectId: string, target: { invoiceId: string } | { month: string; drafts?: boolean }): Promise<{ blob: Blob; filename: string }> {
+    const base = `/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing`;
+    const path = "invoiceId" in target
+      ? `${base}/invoices/${encodeURIComponent(target.invoiceId)}/pdf`
+      : `${base}/months/${encodeURIComponent(target.month)}/pdf${target.drafts ? "?drafts=1" : ""}`;
+    const response = await requestRaw(path);
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    return { blob: await response.blob(), filename: /filename="([^"]+)"/u.exec(disposition)?.[1] ?? "invoices.pdf" };
   },
   listEnergySavingsChecks(projectId: string): Promise<EnergySavingsChecksDto> {
     return requestEnvelope<EnergySavingsChecksDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/savings-checks`);

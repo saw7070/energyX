@@ -5,6 +5,7 @@ export {
   setConfigApiWorkspaceId,
 } from "./client";
 export { ConfigApiError } from "./types";
+export type * from "./billing-types";
 export {
   applyBackendCapabilities,
   getBackendCapabilities,
