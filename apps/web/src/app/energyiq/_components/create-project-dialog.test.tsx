@@ -146,3 +146,40 @@ it("goes back from the reports to the settings without losing either",async()=>{
  expect(pressed("Weekly")).toBe("true");
 });
 
+
+it("starts a town council estate from its template: lights-on hours, the energy review, and notes for the advisor",async()=>{
+ const created=vi.fn(async()=>{});
+ await act(async()=>root.render(<CreateProjectDialog workspaceName="Estate FM" onCreated={created} onClose={()=>{}}/>));
+ await enterName();await click("Singapore");
+ expect(container.textContent).toContain("What kind of building is it?");
+ expect(pressed("Something else")).toBe("true");
+ await click("Town council estate");
+ expect(pressed("Town council estate")).toBe("true");
+ await submit();
+ expect(container.textContent).toContain("Started from the Town council estate template");
+ await submit();
+ expect(pressed("Energy review")).toBe("true");
+ await submit();
+ expect(api.publishEnergyOperatingCalendar).toHaveBeenCalledWith("created-project",{entries:[expect.objectContaining({hoursMeaning:"lights_on"})]},{workspaceId:undefined});
+ const report=JSON.parse(api.reportAgentRequest.mock.calls[0]![2].body);
+ expect(report).toMatchObject({frequency:"monthly",siteReportStyle:"review"});
+ expect(report.contextNotes).toContain("Building type: town council estate");
+ expect(created).toHaveBeenCalledWith("created-project");
+});
+
+it("keeps a home's notes for the advisor even with no reports, and starts it with no set hours",async()=>{
+ const created=vi.fn(async()=>{});
+ await act(async()=>root.render(<CreateProjectDialog workspaceName="Homes" onCreated={created} onClose={()=>{}}/>));
+ await enterName();await click("Singapore");await click("Home");
+ await submit();
+ expect(container.textContent).toContain("Started from the Home template");
+ await submit();
+ expect(pressed("Full report")).toBe("true");
+ await click("Not now");
+ await submit();
+ expect(api.publishEnergyOperatingCalendar).not.toHaveBeenCalled();
+ const report=JSON.parse(api.reportAgentRequest.mock.calls[0]![2].body);
+ expect(report).toMatchObject({frequency:"off",siteReportStyle:"full"});
+ expect(report.contextNotes).toContain("Building type: home");
+ expect(created).toHaveBeenCalledWith("created-project");
+});

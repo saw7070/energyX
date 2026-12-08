@@ -1,12 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 
 /** How long a client keeps its sites' meter readings. Absent means for as long as the client is subscribed. */
-export type EnergyIqReadingRetentionMonths = 3 | 12;
+export type EnergyIqReadingRetentionMonths = 3 | 6 | 12;
 
-export const ENERGYIQ_READING_RETENTION_MONTHS: readonly EnergyIqReadingRetentionMonths[] = [3, 12];
+export const ENERGYIQ_READING_RETENTION_MONTHS: readonly EnergyIqReadingRetentionMonths[] = [3, 6, 12];
 
 export const isEnergyIqReadingRetentionMonths = (value: unknown): value is EnergyIqReadingRetentionMonths =>
-  value === 3 || value === 12;
+  value === 3 || value === 6 || value === 12;
 
 export type EnergyIqReadingRetentionRecord = {
   workspace_id: string;
@@ -19,10 +19,29 @@ export const initializeEnergyIqReadingRetentionSchema = (db: DatabaseSync): void
   db.exec(`
     CREATE TABLE IF NOT EXISTS workspace_reading_retention (
       workspace_id TEXT PRIMARY KEY,
-      months INTEGER NOT NULL CHECK (months IN (3, 12)),
+      months INTEGER NOT NULL CHECK (months IN (3, 6, 12)),
       updated_by TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+  `);
+};
+
+/**
+ * Migration 0064: also allow 6 months. SQLite cannot change a CHECK constraint, so the table is rebuilt with every row
+ * kept as it is.
+ */
+export const allowSixMonthReadingRetention = (db: DatabaseSync): void => {
+  db.exec(`
+    CREATE TABLE workspace_reading_retention_next (
+      workspace_id TEXT PRIMARY KEY,
+      months INTEGER NOT NULL CHECK (months IN (3, 6, 12)),
+      updated_by TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO workspace_reading_retention_next (workspace_id, months, updated_by, updated_at)
+      SELECT workspace_id, months, updated_by, updated_at FROM workspace_reading_retention;
+    DROP TABLE workspace_reading_retention;
+    ALTER TABLE workspace_reading_retention_next RENAME TO workspace_reading_retention;
   `);
 };
 

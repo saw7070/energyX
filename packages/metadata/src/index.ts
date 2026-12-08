@@ -53,7 +53,7 @@ import {
 import { initializeEnergyIqReportTimePolicySchema } from "./energyiq-report-time-policy-store.js";
 import { initializeEnergyIqSourceSyncSchema } from "./energyiq-source-sync-store.js";
 import { initializeEnergyIqLiveConnectorSchema } from "./energyiq-live-connector-store.js";
-import { initializeEnergyIqReadingRetentionSchema } from "./energyiq-reading-retention-store.js";
+import { allowSixMonthReadingRetention, initializeEnergyIqReadingRetentionSchema } from "./energyiq-reading-retention-store.js";
 import { ENERGYIQ_ORGANISATION_ADMIN_ROLE_ID, initializeEnergyIqAccessRoleSchema, upgradeSeededOrganisationAdminRole } from "./energyiq-access-role-store.js";
 import { initializeEnergyIqSavingsChecksSchema, initializeEnergyIqTargetsSchema, migrateEnergyIqTargetsPeakDemand } from "./energyiq-targets-store.js";
 import { initializeEnergyIqBillingSchema } from "./energyiq-billing-store.js";
@@ -4921,6 +4921,16 @@ const runMigrations = (db: DatabaseSync): void => {
     "Add tenant billing: settings, rooms, common areas, tenants, invoices and monthly runs",
     () => {
       initializeEnergyIqBillingSchema(db);
+    },
+    { atomic: true },
+  );
+  // 0062 and 0063 are reserved for the billing extras and Telegram alerts built alongside.
+  runSchemaMigration(
+    db,
+    "0064_energyiq_reading_retention_six_months",
+    "Let a client keep meter readings for 6 months as well as 3 or 12",
+    () => {
+      allowSixMonthReadingRetention(db);
     },
     { atomic: true },
   );

@@ -809,7 +809,7 @@ export const configApi = {
     return requestEnvelope("/api/v1/energy/team/retention");
   },
 
-  setEnergyTeamReadingRetention(body: { months: 3 | 12 | null }): Promise<EnergyTeamReadingRetentionDto> {
+  setEnergyTeamReadingRetention(body: { months: 3 | 6 | 12 | null }): Promise<EnergyTeamReadingRetentionDto> {
     return requestEnvelope("/api/v1/energy/team/retention", { method: "PUT", body: JSON.stringify(body) });
   },
 
