@@ -62,6 +62,21 @@
 .table td { padding:9px 12px; border-bottom:1px solid var(--border); vertical-align:middle; }
 .table tbody tr:last-child td { border-bottom:0; }
 .table td:nth-child(2), .table td:nth-child(3), .table td:nth-child(4), .table th:nth-child(2), .table th:nth-child(3), .table th:nth-child(4) { text-align:right; }
-.rowActions { display:flex; justify-content:flex-end; gap:6px; white-space:nowrap; }
+.rowActions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; }
 .tag { margin-left:8px; padding:1px 8px; border-radius:999px; background:var(--surface-subtle); color:var(--text-secondary); font-size:11.5px; font-weight:600; }
+.cellStack { display:grid; gap:2px; min-width:0; }
+.summary { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 12px; margin:0; font-size:14px; font-variant-numeric:tabular-nums; }
+.payState { display:inline-flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.paid, .partPaid, .unpaid { padding:1px 8px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap; }
+.paid { background:color-mix(in srgb, var(--primary) 14%, transparent); color:var(--primary); }
+.partPaid { background:color-mix(in srgb, #b54708 14%, transparent); color:#b54708; }
+.unpaid { background:var(--surface-subtle); color:var(--text-secondary); }
+.overdue { padding:1px 8px; border-radius:999px; background:color-mix(in srgb, var(--step-error) 12%, transparent); color:var(--step-error); font-size:12px; font-weight:600; white-space:nowrap; }
+.overdueText { color:var(--step-error); font-weight:600; }
+.payments { display:grid; gap:12px; padding:14px 16px; border:1px solid var(--border); border-radius:14px; background:var(--surface); }
+.payments h5 { margin:0; font-size:14.5px; font-weight:650; }
+.payments .cardHeader p { margin:3px 0 0; color:var(--text-secondary); font-size:13px; }
+.paymentList { display:grid; gap:6px; margin:0; padding:0; list-style:none; }
+.paymentList li { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 10px; border:1px solid var(--border); border-radius:10px; font-size:13.5px; font-variant-numeric:tabular-nums; }
+.paymentList li > span { display:grid; gap:2px; min-width:0; overflow-wrap:anywhere; }
 @media (max-width: 640px) { .panel { padding:16px; } .cardHeader { flex-wrap:wrap; } }

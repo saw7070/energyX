@@ -16,6 +16,7 @@ export type EnergyBillingSettingsDto = {
   nextInvoiceNumber: number;
   paymentTermsDays: number;
   paymentNote?: string;
+  emailOnIssue: boolean;
   updatedAt?: string;
 };
 
@@ -31,6 +32,7 @@ export type EnergyBillingSettingsInputDto = {
   invoicePrefix: string;
   paymentTermsDays: number;
   paymentNote: string;
+  emailOnIssue: boolean;
 };
 
 export type EnergyBillingRoomDto = { id: string; name: string; beds: number; meterIds: string[] };
@@ -68,7 +70,33 @@ export type EnergyBillingTenantInputDto = {
   note: string;
 };
 
-export type EnergyBillingMonthSummaryDto = { key: string; drafts: number; issued: number; voided: number; issuedAmount: number };
+export type EnergyBillingMonthSummaryDto = {
+  key: string;
+  drafts: number;
+  issued: number;
+  voided: number;
+  issuedAmount: number;
+  paidAmount: number;
+  outstandingAmount: number;
+};
+
+/** How email leaves the server: "test" only saves messages on the server; "off" means email is not set up. */
+export type EnergyBillingEmailModeDto = "smtp" | "test" | "off";
+
+/** Everything still owed on the site's issued invoices. */
+export type EnergyBillingOutstandingDto = {
+  totals: Array<{ currency: string; outstanding: number; overdue: number; invoices: number }>;
+  tenants: Array<{
+    tenantId: string;
+    name: string;
+    roomName: string;
+    currency: string;
+    outstanding: number;
+    overdue: number;
+    invoices: number;
+    oldestDueDate?: string;
+  }>;
+};
 
 export type EnergyBillingOverviewDto = {
   projectId: string;
@@ -76,10 +104,14 @@ export type EnergyBillingOverviewDto = {
   settings: EnergyBillingSettingsDto | null;
   defaults: { currency: string; pricePerKwh: number | null };
   sitePeakWindows: EnergyBillingPeakWindowDto[];
+  /** The site's rate makes public holidays off-peak all day. */
+  siteHolidaysOffPeak: boolean;
   rooms: EnergyBillingRoomDto[];
   commonAreas: EnergyBillingCommonAreaDto[];
   tenants: EnergyBillingTenantDto[];
   months: EnergyBillingMonthSummaryDto[];
+  outstanding: EnergyBillingOutstandingDto;
+  emailMode: EnergyBillingEmailModeDto;
   canEdit: boolean;
 };
 
@@ -109,6 +141,38 @@ export type EnergyBillingTenantBillDto = {
 
 export type EnergyBillingReadingIssueDto = { meterId: string; places: string[]; missingDays: string[]; estimatedDays: string[] };
 
+export type EnergyBillingPaymentDto = {
+  id: string;
+  invoiceId: string;
+  amount: number;
+  paidOn: string;
+  method?: string;
+  note?: string;
+  recordedBy: string;
+  recordedAt: string;
+};
+
+export type EnergyBillingPaymentInputDto = { amount: number; paidOn: string; method: string; note: string };
+
+/** What has been paid on an issued invoice. */
+export type EnergyBillingInvoicePaymentDto = {
+  status: "unpaid" | "part_paid" | "paid";
+  paid: number;
+  outstanding: number;
+  overdue: boolean;
+  payments: EnergyBillingPaymentDto[];
+};
+
+/** The latest attempt to email an invoice; "test" means it was only saved on the server. */
+export type EnergyBillingInvoiceEmailDto = {
+  status: "sent" | "failed";
+  mode: "smtp" | "test";
+  to: string;
+  sentAt: string;
+  error?: string;
+  sentCount: number;
+};
+
 export type EnergyBillingInvoiceDto = {
   id: string;
   tenantId: string;
@@ -122,16 +186,32 @@ export type EnergyBillingInvoiceDto = {
   currency: string;
   amount: number;
   details: {
-    tenant?: { name: string; roomName: string };
+    tenant?: { name: string; roomName: string; email?: string };
     readingIssues?: EnergyBillingReadingIssueDto[];
     bill?: EnergyBillingTenantBillDto;
+    holidaysOffPeak?: boolean;
+    offPeakHolidays?: string[];
   };
+  payment?: EnergyBillingInvoicePaymentDto;
+  email?: EnergyBillingInvoiceEmailDto;
+};
+
+/** What happened when invoices were emailed. */
+export type EnergyBillingEmailResultDto = {
+  mode: EnergyBillingEmailModeDto;
+  sent: Array<{ invoiceId: string; number?: string; tenantName: string; to: string }>;
+  noEmail: Array<{ invoiceId: string; number?: string; tenantName: string }>;
+  failed: Array<{ invoiceId: string; number?: string; tenantName: string; error: string }>;
+  alreadySent: number;
 };
 
 export type EnergyBillingMonthDto = {
   month: { key: string; from: string; to: string };
   currency: string;
   peakWindows: EnergyBillingPeakWindowDto[];
+  /** Public holidays are charged off-peak all day this month; offPeakHolidays are the month's holidays. */
+  holidaysOffPeak: boolean;
+  offPeakHolidays: string[];
   openDays: number;
   calculation: {
     bills: EnergyBillingTenantBillDto[];
