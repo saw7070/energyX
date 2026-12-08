@@ -1,8 +1,10 @@
 import type { MetadataStore } from "@datafoundry/metadata";
 
+import { createMailDelivery, type MailDelivery } from "../email/mail-delivery.js";
 import { defineBackgroundJob } from "../observability/background-jobs.js";
 import { logger } from "../observability/logger.js";
 import { invoiceHasReadingIssues, issueBillingInvoices, prepareBillingMonth, previousBillingMonth } from "./energy-billing.js";
+import { emailBillingInvoices } from "./energy-billing-email.js";
 import { localDate } from "./energy-portfolio.js";
 import { readerForWorkspace } from "./energy-recipients.js";
 
@@ -10,7 +12,8 @@ import { readerForWorkspace } from "./energy-recipients.js";
  * Once a month per site that asks for it (Billing → Settings → "Prepare invoices each month"): on the 1st, after the
  * night's readings are in, last month's invoices are prepared as drafts. With "Issue them too", drafts whose readings
  * are complete are issued straight away; any with missing or estimated readings stay drafts for someone to check.
- * A month is done once per site; a failed attempt is tried again each hour until the 7th. Off with
+ * With "Email invoices to tenants when they are issued", the invoices issued here are emailed too (never one that has
+ * already gone out). A month is done once per site; a failed attempt is tried again each hour until the 7th. Off with
  * ENERGYIQ_BILLING_DRAFTS_ENABLED=false.
  */
 const CHECK_INTERVAL_MS = 60 * 60_000;
@@ -27,10 +30,12 @@ export const createEnergyBillingWorker = (input: {
   env?: Record<string, string | undefined>;
   now?: () => Date;
   prepare?: typeof prepareBillingMonth;
+  delivery?: MailDelivery;
 }): EnergyBillingWorker => {
   const env = input.env ?? process.env;
   const now = input.now ?? (() => new Date());
   const prepare = input.prepare ?? prepareBillingMonth;
+  let delivery = input.delivery;
   const job = defineBackgroundJob("billing-drafts", { staleAfterMs: 3 * CHECK_INTERVAL_MS });
   let timer: NodeJS.Timeout | undefined;
   let kickoff: NodeJS.Timeout | undefined;
@@ -62,10 +67,17 @@ export const createEnergyBillingWorker = (input: {
           const settings = billing.getSettings(projectId);
           const drafts = view.invoices.filter((invoice) => invoice.status === "draft");
           const ready = settings?.autoIssue ? drafts.filter((invoice) => !invoiceHasReadingIssues(invoice)) : [];
-          if (ready.length > 0) {
-            issueBillingInvoices({ metadataStore: input.metadataStore, projectId, monthKey: month.key, userId: reader.id, issueDate: today, invoiceIds: ready.map((invoice) => invoice.id) });
+          const issued = ready.length > 0
+            ? issueBillingInvoices({ metadataStore: input.metadataStore, projectId, monthKey: month.key, userId: reader.id, issueDate: today, invoiceIds: ready.map((invoice) => invoice.id) })
+            : [];
+          let emailed = "";
+          if (settings?.emailOnIssue && issued.length > 0) {
+            delivery ??= createMailDelivery(env);
+            const email = await emailBillingInvoices({ metadataStore: input.metadataStore, projectId, invoices: issued, delivery, trigger: "auto", today, now });
+            emailed = email.mode === "off" ? ";emailed:off" : `;emailed:${email.sent.length}`;
+            if (email.failed.length > 0) log.warn("email failed", { project_id: projectId, month: month.key, failed: email.failed.length });
           }
-          billing.recordRun(projectId, month.key, `prepared:${drafts.length};issued:${ready.length}`, at);
+          billing.recordRun(projectId, month.key, `prepared:${drafts.length};issued:${ready.length}${emailed}`, at);
           log.info("prepared", { project_id: projectId, month: month.key, drafts: drafts.length, issued: ready.length });
           job.succeeded(projectId);
         } catch (error) {

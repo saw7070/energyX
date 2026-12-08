@@ -1,15 +1,17 @@
 import { LocalDataGateway } from "@datafoundry/data-gateway";
 import { createMetadataStore } from "@datafoundry/metadata";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import type { MailMessage } from "../email/mail-delivery.js";
 import type { ConfigApiContext } from "../routes/types.js";
 import { ensureEnergyIqBootstrap } from "./energy-bootstrap.js";
 import { handleEnergyApiRequest } from "./energy-api.js";
+import { siteToday } from "./energy-billing.js";
 import { createEnergyBillingWorker } from "./energy-billing-worker.js";
 import { materializeTestProjectSnapshot } from "./energy-test-materialization.js";
 
@@ -62,20 +64,44 @@ type Overview = {
   rooms: Array<{ id: string; name: string }>;
   commonAreas: Array<{ id: string }>;
   tenants: Array<{ id: string; name: string }>;
-  months: Array<{ key: string; drafts: number; issued: number; voided: number; issuedAmount: number }>;
+  months: Array<{ key: string; drafts: number; issued: number; voided: number; issuedAmount: number; paidAmount: number; outstandingAmount: number }>;
+  outstanding: {
+    totals: Array<{ currency: string; outstanding: number; overdue: number; invoices: number }>;
+    tenants: Array<{ name: string; roomName: string; outstanding: number; overdue: number; invoices: number }>;
+  };
+  siteHolidaysOffPeak: boolean;
+  emailMode: string;
 };
-type Invoice = { id: string; tenantId: string; status: string; number?: string; amount: number; details: { tenant: { name: string } } };
+type Payment = { id: string; amount: number; paidOn: string; method?: string };
+type Invoice = {
+  id: string; tenantId: string; status: string; number?: string; amount: number;
+  details: { tenant: { name: string }; holidaysOffPeak?: boolean; offPeakHolidays?: string[] };
+  payment?: { status: string; paid: number; outstanding: number; overdue: boolean; payments: Payment[] };
+  email?: { status: string; mode: string; to: string; sentCount: number };
+};
+type EmailResult = {
+  mode: string;
+  sent: Array<{ tenantName: string; number?: string; to: string }>;
+  noEmail: Array<{ tenantName: string }>;
+  failed: unknown[];
+  alreadySent: number;
+};
 type MonthView = {
+  holidaysOffPeak: boolean;
+  offPeakHolidays: string[];
   calculation: {
-    bills: Array<{ tenantName: string; days: number; finalBill: boolean; roomKwh: { offPeak: number }; commonAreas: Array<{ kwh: { offPeak: number } }>; amount: number }>;
+    bills: Array<{ tenantName: string; days: number; finalBill: boolean; roomKwh: { peak: number; offPeak: number }; commonAreas: Array<{ kwh: { offPeak: number } }>; amount: number }>;
     unbilled: unknown[];
     readingIssues: Array<{ meterId: string; places: string[]; missingDays: string[] }>;
   };
   invoices: Invoice[];
 };
+const WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday"] as const;
+const ALL_DAYS = { monday: [], tuesday: [], wednesday: [], thursday: [], friday: [], saturday: [], sunday: [] };
 
 describe("tenant billing API", () => {
   const previousDuckDb = process.env.ENERGYIQ_DUCKDB_PATH;
+  const previousMail = { delivery: process.env.AUTH_EMAIL_DELIVERY, outbox: process.env.ENERGYIQ_MAIL_OUTBOX_DIR };
   let root: string;
   let metadata: ReturnType<typeof createMetadataStore>;
   let context: Required<ConfigApiContext>;
@@ -100,6 +126,10 @@ describe("tenant billing API", () => {
     metadata.close();
     if (previousDuckDb === undefined) delete process.env.ENERGYIQ_DUCKDB_PATH;
     else process.env.ENERGYIQ_DUCKDB_PATH = previousDuckDb;
+    if (previousMail.delivery === undefined) delete process.env.AUTH_EMAIL_DELIVERY;
+    else process.env.AUTH_EMAIL_DELIVERY = previousMail.delivery;
+    if (previousMail.outbox === undefined) delete process.env.ENERGYIQ_MAIL_OUTBOX_DIR;
+    else process.env.ENERGYIQ_MAIL_OUTBOX_DIR = previousMail.outbox;
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
@@ -176,7 +206,132 @@ describe("tenant billing API", () => {
     expect(reissued.invoices.find((invoice) => invoice.id === chenDraft.id)?.number).toBe("INV-00004");
 
     const overview = data<Overview>(await call("GET", billing()));
-    expect(overview.months).toEqual([{ key: "2026-09", drafts: 0, issued: 3, voided: 1, issuedAmount: 648 }]);
+    expect(overview.months).toEqual([{ key: "2026-09", drafts: 0, issued: 3, voided: 1, issuedAmount: 648, paidAmount: 0, outstandingAmount: 648 }]);
+  }, 120_000);
+
+  it("records payments, shows what each tenant still owes, and keeps money off void invoices", async () => {
+    await setUpSite();
+    const today = siteToday("Asia/Singapore");
+    await call("POST", billing("months", "2026-09", "prepare"));
+    const issued = data<{ invoices: Invoice[] }>(await call("POST", billing("months", "2026-09", "issue"), {})).invoices;
+    const [aisha, ben, chen] = issued;
+    expect(issued.map((invoice) => invoice.payment?.status)).toEqual(["unpaid", "unpaid", "unpaid"]);
+
+    const pay = (invoice: Invoice, body: Record<string, unknown>) => call("POST", billing("invoices", invoice.id, "payments"), body);
+    const afterFirst = data<{ invoices: Invoice[] }>(await pay(aisha!, { amount: 100, paidOn: today, method: "Bank transfer 1234" })).invoices;
+    expect(afterFirst[0]!.payment).toMatchObject({ status: "part_paid", paid: 100, outstanding: 206, overdue: false, payments: [{ amount: 100, paidOn: today, method: "Bank transfer 1234" }] });
+    // Never more than is owed, never in the future.
+    expect((await pay(aisha!, { amount: 206.01, paidOn: today })).status).toBe(400);
+    expect((await pay(aisha!, { amount: 1, paidOn: "2999-01-01" })).status).toBe(400);
+    const afterSecond = data<{ invoices: Invoice[] }>(await pay(aisha!, { amount: "206", paidOn: today })).invoices;
+    expect(afterSecond[0]!.payment).toMatchObject({ status: "paid", paid: 306, outstanding: 0 });
+    // The issued invoice itself is unchanged.
+    expect({ ...afterSecond[0], payment: undefined, email: undefined }).toEqual({ ...aisha, payment: undefined, email: undefined });
+    const benPaid = data<{ invoices: Invoice[] }>(await pay(ben!, { amount: 52, paidOn: today })).invoices[1]!;
+
+    const overview = data<Overview>(await call("GET", billing()));
+    expect(overview.months[0]).toMatchObject({ issuedAmount: 648, paidAmount: 358, outstandingAmount: 290 });
+    expect(overview.outstanding.totals).toEqual([{ currency: "SGD", outstanding: 290, overdue: 0, invoices: 2 }]);
+    expect(overview.outstanding.tenants.map((tenant) => [tenant.name, tenant.roomName, tenant.outstanding, tenant.invoices])).toEqual([
+      ["Ben", "Room B", 200, 1], ["Chen", "Room B", 90, 1],
+    ]);
+
+    // Money stays on record: an invoice with payments is not voided until they are removed.
+    expect((await call("POST", billing("invoices", ben!.id, "void"))).status).toBe(409);
+    const benPayment = benPaid.payment!.payments[0]!.id;
+    expect((await call("DELETE", billing("invoices", aisha!.id, "payments", benPayment))).status).toBe(404);
+    const removed = data<{ invoices: Invoice[] }>(await call("DELETE", billing("invoices", ben!.id, "payments", benPayment))).invoices;
+    expect(removed[1]!.payment).toMatchObject({ status: "unpaid", paid: 0, outstanding: 252 });
+    expect((await call("POST", billing("invoices", ben!.id, "void"))).status).toBe(200);
+    // Void invoices and drafts take no payments.
+    expect((await pay(ben!, { amount: 1, paidOn: today })).status).toBe(409);
+    const redone = data<MonthView>(await call("POST", billing("months", "2026-09", "prepare"))).invoices;
+    const benDraft = redone.find((invoice) => invoice.status === "draft")!;
+    expect(benDraft.payment).toBeUndefined();
+    expect((await pay(benDraft, { amount: 1, paidOn: today })).status).toBe(409);
+    expect(data<Overview>(await call("GET", billing())).outstanding.tenants.map((tenant) => tenant.name)).toEqual(["Chen"]);
+    expect(chen!.number).toBe("INV-00003");
+  }, 120_000);
+
+  it("charges use on the site's public holidays off-peak when its rate says so", async () => {
+    await setUpSite({ peakPricePerKwh: 0.5 });
+    const policy = metadata.energyIq.operationalPolicy;
+    const tariff = (version: string, holidaysOffPeak: boolean) => policy.publishTariffSchedule({
+      version_id: version, project_id: PROJECT, published_by: "dev-user", activate: true,
+      entries: [{
+        id: "billing-tou", owner: { kind: "project" }, effective_from: "2026-01-01T00:00:00+08:00", currency: "SGD", rate_per_kwh: 0.25,
+        time_of_use: { peak_rate_per_kwh: 0.35, peak_windows: [{ days: [...WEEKDAYS], from: "09:00", to: "18:00" }], holidays_off_peak: holidaysOffPeak },
+      }],
+    });
+    tariff("billing-tou-v1", true);
+    policy.publishOperatingCalendar({
+      version_id: "billing-calendar-v1", project_id: PROJECT, published_by: "dev-user", activate: true,
+      entries: [{
+        id: "billing-calendar", owner: { kind: "project" }, effective_from: "2026-01-01", weekly: ALL_DAYS,
+        exceptions: [{ date: "2026-09-14", operating: [], label: "Made-up Day", classification: "public_holiday" }],
+      }],
+    });
+    expect(data<Overview>(await call("GET", billing())).siteHolidaysOffPeak).toBe(true);
+
+    // 22 weekdays in September 2026 with 9 peak hours of 1 kWh each; Monday 14 September is a holiday.
+    const september = data<MonthView>(await call("GET", billing("months", "2026-09")));
+    expect(september).toMatchObject({ holidaysOffPeak: true, offPeakHolidays: ["2026-09-14"] });
+    expect(september.calculation.bills[0]).toMatchObject({ tenantName: "Aisha", roomKwh: { peak: 189, offPeak: 531 } });
+
+    const prepared = data<MonthView>(await call("POST", billing("months", "2026-09", "prepare"))).invoices;
+    expect(prepared.map((invoice) => [invoice.details.tenant.name, invoice.details.holidaysOffPeak, invoice.details.offPeakHolidays])).toEqual([
+      ["Aisha", true, ["2026-09-14"]], ["Ben", true, ["2026-09-14"]], ["Chen", true, ["2026-09-14"]],
+    ]);
+    expect(((await call("GET", billing("invoices", prepared[0]!.id, "pdf"))).body as Buffer).subarray(0, 5).toString()).toBe("%PDF-");
+
+    // Without it, the holiday's peak hours are peak like any other Monday.
+    tariff("billing-tou-v2", false);
+    const plain = data<MonthView>(await call("GET", billing("months", "2026-09")));
+    expect(plain).toMatchObject({ holidaysOffPeak: false, offPeakHolidays: [] });
+    expect(plain.calculation.bills[0]!.roomKwh).toEqual({ peak: 198, offPeak: 522 });
+  }, 120_000);
+
+  it("emails issued invoices to tenants with an address, when issued and on request, as the server's mail allows", async () => {
+    const outbox = join(root, "outbox");
+    process.env.AUTH_EMAIL_DELIVERY = "test";
+    process.env.ENERGYIQ_MAIL_OUTBOX_DIR = outbox;
+    await setUpSite({ emailOnIssue: true });
+    expect(data<Overview>(await call("GET", billing()))).toMatchObject({ emailMode: "test", settings: { emailOnIssue: true } });
+    await call("POST", billing("months", "2026-09", "prepare"));
+    const issued = data<{ invoices: Invoice[]; email: EmailResult }>(await call("POST", billing("months", "2026-09", "issue"), {}));
+    // Only Aisha has an email address; Ben and Chen are listed so someone can give them their invoice.
+    expect(issued.email).toEqual({
+      mode: "test",
+      sent: [{ invoiceId: issued.invoices[0]!.id, number: "INV-00001", tenantName: "Aisha", to: "aisha@example.com" }],
+      noEmail: [{ invoiceId: issued.invoices[1]!.id, number: "INV-00002", tenantName: "Ben" }, { invoiceId: issued.invoices[2]!.id, number: "INV-00003", tenantName: "Chen" }],
+      failed: [],
+      alreadySent: 0,
+    });
+    expect(issued.invoices[0]!.email).toMatchObject({ status: "sent", mode: "test", to: "aisha@example.com", sentCount: 1 });
+    expect(issued.invoices[1]!.email).toBeUndefined();
+    const saved = readdirSync(outbox);
+    expect(saved).toHaveLength(1);
+    const message = JSON.parse(readFileSync(join(outbox, saved[0]!, "message.json"), "utf8")) as Record<string, unknown>;
+    expect(message).toMatchObject({
+      fromName: "Sunrise Hostel Pte Ltd",
+      to: ["aisha@example.com"],
+      subject: "Invoice INV-00001 from Sunrise Hostel Pte Ltd: electricity, September 2026",
+      attachments: [{ filename: "Invoice-INV-00001.pdf", contentType: "application/pdf" }],
+    });
+    expect(message.text).toContain("Amount: SGD 306.00");
+
+    // Pressing Email sends it again; "Email all" sends every issued invoice with an address.
+    const again = data<{ invoices: Invoice[]; email: EmailResult }>(await call("POST", billing("invoices", issued.invoices[0]!.id, "email")));
+    expect(again.email.sent.map((sent) => sent.to)).toEqual(["aisha@example.com"]);
+    expect(again.invoices[0]!.email?.sentCount).toBe(2);
+    const all = data<{ invoices: Invoice[]; email: EmailResult }>(await call("POST", billing("months", "2026-09", "email")));
+    expect([all.email.sent.length, all.email.noEmail.map((item) => item.tenantName)]).toEqual([1, ["Ben", "Chen"]]);
+    expect(all.invoices.map((invoice) => invoice.email?.sentCount ?? 0)).toEqual([3, 0, 0]);
+
+    // With no email set up, the server says so rather than pretending.
+    delete process.env.AUTH_EMAIL_DELIVERY;
+    expect(data<Overview>(await call("GET", billing())).emailMode).toBe("off");
+    expect((await call("POST", billing("invoices", issued.invoices[0]!.id, "email"))).status).toBe(409);
   }, 120_000);
 
   it("checks what it is given, and keeps billing to people who may change the site", async () => {
@@ -206,5 +361,19 @@ describe("tenant billing API", () => {
     now = new Date("2026-10-01T01:30:00.000Z");
     await worker.runOnce();
     expect(metadata.energyIq.billing.listInvoices(PROJECT, "2026-09")).toHaveLength(3);
+  }, 120_000);
+
+  it("emails the invoices it issues on the 1st when the site asks, once", async () => {
+    await setUpSite({ monthlyDrafts: true, autoIssue: true, emailOnIssue: true });
+    const sent: MailMessage[] = [];
+    const delivery = { mode: "smtp" as const, send: async (message: MailMessage) => { sent.push(message); } };
+    const worker = createEnergyBillingWorker({ metadataStore: metadata, fallbackReaderUserId: "dev-user", now: () => new Date("2026-10-01T00:30:00.000Z"), delivery });
+    await worker.runOnce();
+    expect(sent.map((message) => [message.to, message.fromName, message.attachments?.[0]?.filename])).toEqual([
+      [["aisha@example.com"], "Sunrise Hostel Pte Ltd", "Invoice-INV-00001.pdf"],
+    ]);
+    expect(metadata.energyIq.billing.findRun(PROJECT, "2026-09")?.outcome).toBe("prepared:3;issued:3;emailed:1");
+    await worker.runOnce();
+    expect(sent).toHaveLength(1);
   }, 120_000);
 });
