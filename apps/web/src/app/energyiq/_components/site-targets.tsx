@@ -11,6 +11,7 @@ import { getMeterAlertSettings, updateMeterAlertSettings, type MeterAlertSetting
 import { withCurrency } from "./money";
 import { siteTargetsMessages } from "./site-targets-messages";
 import styles from "./site-targets.module.css";
+import { TelegramAlertsCard } from "./telegram-alerts-card";
 
 const THRESHOLDS = [20, 30, 50, 100];
 const WARN_LEVELS = [80, 90, 95];
@@ -87,6 +88,7 @@ export function SiteTargetsView({ targets, busy, error, notice, onSave }: {
         <PeakCard targets={targets} busy={busy} onSave={onSave} />
         <AlertsCard targets={targets} busy={busy} onSave={onSave} />
         <PatternCard projectId={targets.projectId} />
+        <TelegramAlertsCard projectId={targets.projectId} />
       </div>
     </section>
   );

@@ -1,4 +1,4 @@
-import { createMetadataStore } from "@datafoundry/metadata";
+import { createMetadataStore, EnergyIqTelegramStore } from "@datafoundry/metadata";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -387,7 +387,11 @@ describe("Live hourly use: run after each live check", () => {
       store.recordCheck(PROJECT, null, new Date(sg("2026-11-18T03:00")));
       const read = vi.fn(async () => daily({ through: "2026-11-18T02", meters }));
       const send = vi.fn<(message: { to: string[]; subject: string; text: string }) => Promise<void>>(async () => undefined);
-      const runAt = (local: string) => runLiveHourAlerts({ metadataStore: metadata, projectId: PROJECT, now: new Date(sg(local) + 10 * MIN), env: ON, send, read });
+      // The site's Telegram alerts chat gets each one too, as soon as it is raised.
+      new EnergyIqTelegramStore(metadata.db).setChats(PROJECT, { alertsChatId: "-1007777777777" }, "owner");
+      const telegrams: Array<{ chatId: string; text: string }> = [];
+      const telegram = { enabled: true, send: async (chatId: string, text: string) => { telegrams.push({ chatId, text }); } };
+      const runAt = (local: string) => runLiveHourAlerts({ metadataStore: metadata, projectId: PROJECT, now: new Date(sg(local) + 10 * MIN), env: ON, send, telegram, read });
       for (let at = sg("2026-11-18T10:00"); at <= sg("2026-11-18T15:00"); at += 15 * MIN) await poll(metadata, at);
       // 3:10 pm: the pump's latest value is from 2:50 pm, so 2–3 pm is not known yet.
       expect((await runAt("2026-11-18T15:00")).opened).toEqual([]);
@@ -412,6 +416,8 @@ describe("Live hourly use: run after each live check", () => {
       const third = await runAt("2026-11-18T16:15");
       expect(third).toMatchObject({ opened: [], resolved: [], emailed: [] });
       expect(send).toHaveBeenCalledTimes(2);
+      expect(telegrams.map((message) => [message.chatId, message.text.split("\n")[0]])).toEqual(send.mock.calls.map(([message]) => ["-1007777777777", message.subject]));
+      expect(telegrams.every((message) => message.text.includes("Seen from the live readings within the hour"))).toBe(true);
     });
   });
 

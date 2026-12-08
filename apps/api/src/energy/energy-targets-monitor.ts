@@ -8,11 +8,14 @@ import { sendPendingAlertEmails, type AlertEmail } from "./energy-alert-emails.j
 import { runMeterAlerts, type MeterAlertReadings } from "./energy-meter-alerts.js";
 import { evaluateSiteChecks, localDate, shiftDate, type OvernightFinding, type PeakDemandStatus, type PortfolioBudgetStatus } from "./energy-portfolio.js";
 import { readerForWorkspace, siteAlertRecipients } from "./energy-recipients.js";
+import { createTelegramDelivery, type TelegramDelivery } from "./energy-telegram-delivery.js";
+import { queueTelegramMessages, sendTelegramMessages, telegramText } from "./energy-telegram-outbox.js";
 
 /**
  * Once a day per site, after the night's readings are in: is the month heading over budget, was last night's use
  * unusually high, and did demand reach the site's limit or set a new high? Each finding becomes an alert in the bell
- * (kept, so it is shown once per person) and, unless turned off, one email to the site's alert recipients.
+ * (kept, so it is shown once per person) and, unless turned off, one email to the site's alert recipients, and one
+ * Telegram message to the site's alerts chat when the server has a bot token and the site a chat.
  *
  * Every hour, too, each site with new readings since its last check (the nightly update, its hourly retries, an
  * upload) is checked for meter alerts: meters that stopped sending, a meter that used power it never should, and
@@ -90,6 +93,8 @@ export const createEnergyTargetsMonitor = (input: {
   metadataStore: MetadataStore;
   env?: NodeJS.ProcessEnv;
   delivery?: MailDelivery;
+  /** Telegram, from TELEGRAM_BOT_TOKEN by default; tests pass their own. */
+  telegram?: TelegramDelivery;
   fallbackReaderUserId?: string;
   now?: () => Date;
   /** Reads a site's meter readings for the meter alerts; tests pass their own. */
@@ -98,6 +103,7 @@ export const createEnergyTargetsMonitor = (input: {
   const env = input.env ?? process.env;
   const now = input.now ?? (() => new Date());
   const delivery = input.delivery ?? createMailDelivery(env);
+  const telegram = input.telegram ?? createTelegramDelivery(env);
   const emailsOn = env.ENERGYIQ_TARGET_ALERT_EMAILS?.trim().toLowerCase() !== "false";
   const publicBaseUrl = loadPasswordAuthConfig(env).publicBaseUrl;
   const meterAlertsOn = env.ENERGYIQ_METER_ALERTS_ENABLED?.trim().toLowerCase() !== "false";
@@ -125,6 +131,7 @@ export const createEnergyTargetsMonitor = (input: {
               now: at,
               env,
               ...(delivery.mode !== "off" ? { send: delivery.send } : {}),
+              ...(telegram.enabled ? { telegram } : {}),
               publicBaseUrl,
               ...(input.readMeterAlertReadings ? { read: input.readMeterAlertReadings } : {}),
             });
@@ -134,6 +141,9 @@ export const createEnergyTargetsMonitor = (input: {
           } catch (error) {
             log.error("meter-alerts-failed", { project_id: project.id, code: error instanceof Error ? error.message.slice(0, 160) : "unknown" });
           }
+        } else if (telegram.enabled) {
+          // The meter alerts send the site's waiting Telegram messages each hour; with them off, that is done here.
+          await sendTelegramMessages({ db: input.metadataStore.db, projectId: project.id, telegram, now: at });
         }
         const local = localDate(at, project.timezone);
         const hour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: project.timezone, hour: "2-digit", hourCycle: "h23" }).format(at));
@@ -168,6 +178,18 @@ export const createEnergyTargetsMonitor = (input: {
             now: at,
           }));
           checked.set(project.id, local);
+          // Telegram first, and on its own: a message that fails waits in the outbox, and never stops the emails.
+          if (fresh.length && telegram.enabled) {
+            try {
+              const queued = queueTelegramMessages({
+                db: input.metadataStore.db, projectId: project.id, now: at,
+                messages: fresh.map((alert) => ({ key: `target:${alert.key}`, role: "alerts" as const, text: telegramText(targetAlertEmail(project.name, alert, publicBaseUrl, project.id)) })),
+              });
+              if (queued) await sendTelegramMessages({ db: input.metadataStore.db, projectId: project.id, telegram, now: at });
+            } catch (error) {
+              log.warn("telegram-failed", { project_id: project.id, code: error instanceof Error ? error.message.slice(0, 160) : "unknown" });
+            }
+          }
           if (fresh.length === 0 || !emailsOn || delivery.mode === "off") continue;
           const sent = await sendPendingAlertEmails({
             metadataStore: input.metadataStore,

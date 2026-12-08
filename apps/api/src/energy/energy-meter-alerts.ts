@@ -15,7 +15,8 @@
  *
  * Checking the same readings again changes nothing, so the nightly update, its hourly retries and uploads can all
  * trigger a check. Emails go out only when ENERGYIQ_ALERT_EMAILS_ENABLED=true and mail is configured; the bell always
- * shows the alerts.
+ * shows the alerts. Telegram messages (energy-telegram-outbox.ts) go out when the server has a bot token and the site a
+ * chat: stopped sending to the operations chat, everything else to the alerts chat.
  *
  * On sites with a live connection, unusual use and never-use are also judged within the hour from the live readings
  * (energy-live-hour-alerts.ts), on the hours after these readings end. Those alerts carry `live: true`. Once these
@@ -55,6 +56,19 @@ import { buildEnergyProjectInformation } from "./energy-project-information.js";
 import { withEnergyProjectPublicationReadLock } from "./energy-project-materialization.js";
 import { resolveEnergyPublishedMeterPoints } from "./energy-query-context.js";
 import { hardwareAlertRecipients, operatorAlertRecipients } from "./energy-recipients.js";
+import type { TelegramDelivery } from "./energy-telegram-delivery.js";
+import {
+  backTelegramText,
+  clusterByTime,
+  offlineTelegramText,
+  openInEnergyX,
+  queueTelegramMessages,
+  sendTelegramMessages,
+  telegramChatsSet,
+  telegramText,
+  type QuietMeter,
+  type TelegramMessage,
+} from "./energy-telegram-outbox.js";
 
 const DAY_MS = 24 * HOUR_MS;
 const log = logger.child({ component: "meter-alert" });
@@ -768,6 +782,62 @@ export function meterAlertEmail(input: { site: string; timezone: string; alert: 
   return null;
 }
 
+/**
+ * The Telegram messages a check's changes call for, by the same rules as the emails: nothing only counted in a summary
+ * or recorded at a site's first check. Meters that stopped sending go to the operations chat, those that stopped within
+ * an hour of each other in one message which, for two or more, says their gateway or its power or internet looks down
+ * and someone should check on site (`watchedMeters`, the meters that could stop, tells when it is all of them); meters
+ * sending again likewise. Everything else goes to the alerts chat, shortened from its email.
+ */
+export function meterAlertTelegrams(input: { changes: MeterAlertChanges; site: string; timezone: string; projectId: string; publicBaseUrl?: string; watchedMeters?: number }): TelegramMessage[] {
+  const { site, timezone } = input;
+  const facility = openInEnergyX(input.publicBaseUrl, "/energyiq/project-configuration", { projectId: input.projectId, tab: "availability" });
+  const analysis = openInEnergyX(input.publicBaseUrl, "/energyiq/analysis", { projectId: input.projectId });
+  const quiet = (alert: MeterAlertRecord) => alert.payload.suppressed === true || alert.payload.seeded === true;
+  const resolvedNow = new Set(input.changes.resolved.map((alert) => alert.key));
+  const messages: TelegramMessage[] = [];
+  const stopped: Array<{ key: string; since: string; meters: QuietMeter[] }> = [];
+  for (const alert of input.changes.opened) {
+    if (quiet(alert)) continue;
+    if (alert.kind === "meter_offline") {
+      // Found only once it was over: the one "sending again" message below says both.
+      const meters = payloadMeters(alert.payload);
+      if (!resolvedNow.has(alert.key) && meters.length) stopped.push({ key: alert.key, since: String(alert.payload.since ?? meters[0]!.since), meters });
+      continue;
+    }
+    const email = meterAlertEmail({ site, timezone, alert, link: analysis ? `\n\n${analysis}` : "" });
+    if (email) messages.push({ key: `meter:${email.key}`, role: "alerts", text: telegramText(email, alert.payload.live === true ? LIVE_TELEGRAM_NOTE : undefined) });
+  }
+  const unique = (meters: QuietMeter[]) => [...new Map(meters.map((meter) => [meter.id, meter])).values()];
+  for (const group of clusterByTime(stopped, (item) => item.since)) {
+    const meters = unique(group.flatMap((item) => item.meters));
+    const everyMeter = input.watchedMeters !== undefined && meters.length > 1 && meters.length >= input.watchedMeters;
+    messages.push({
+      key: `meter-offline:${shortId(group.map((item) => item.key).sort().join(","))}`,
+      role: "operations",
+      text: offlineTelegramText({ site, timezone, meters, everyMeter, live: false, link: facility }),
+    });
+  }
+  const backs = input.changes.resolved.flatMap((alert) => {
+    if (alert.kind !== "meter_offline" || quiet(alert) || typeof alert.payload.back !== "string") return [];
+    const meters = payloadMeters(alert.payload);
+    return meters.length ? [{ key: alert.key, back: alert.payload.back, meters }] : [];
+  });
+  for (const group of clusterByTime(backs, (item) => item.back)) {
+    messages.push({
+      key: `meter-back:${shortId(group.map((item) => item.key).sort().join(","))}`,
+      role: "operations",
+      text: backTelegramText({ site, timezone, meters: unique(group.flatMap((item) => item.meters)), back: group.map((item) => item.back).sort().at(-1)!, live: false, link: facility }),
+    });
+  }
+  return messages;
+}
+const LIVE_TELEGRAM_NOTE = "Seen from the live readings within the hour; the next daily update checks it again.";
+
+/** The meters that could be found to stop sending: in use, and neither idle, never used nor used now and then. */
+export const watchedMeterCount = (meters: readonly MeterAlertInputMeter[]): number =>
+  meters.filter((meter) => !meter.notInUse && !meter.idleWhenQuiet && !meter.neverUsed && !meter.occasionalUse).length;
+
 export type MeterAlertRun = { checked: boolean; opened: MeterAlertRecord[]; resolved: MeterAlertRecord[]; emailed: string[]; emailFailures: number };
 
 /** An email still unsent after this long is not news any more: it is left in the outbox, unsent, for the record. */
@@ -779,7 +849,8 @@ type Send = (message: { to: string[]; subject: string; text: string }) => Promis
  * whatever is waiting in its outbox. The alerts, the check and the emails about them are saved in one transaction, so
  * an email that cannot be sent is tried again at the next hourly check (for up to two days) rather than lost. `send`
  * is given only when mail is configured; emails also need ENERGYIQ_ALERT_EMAILS_ENABLED=true, and none are written
- * while they are off.
+ * while they are off. `telegram` is given when the server has a Telegram bot token: messages are written for the
+ * site's chats in the same transaction, and sent after it (a failure there never fails the check).
  */
 export async function runMeterAlerts(input: {
   metadataStore: MetadataStore;
@@ -787,6 +858,7 @@ export async function runMeterAlerts(input: {
   now: Date;
   env?: Record<string, string | undefined>;
   send?: Send;
+  telegram?: TelegramDelivery;
   publicBaseUrl?: string;
   read?: (metadataStore: MetadataStore, projectId: string, now: Date) => Promise<MeterAlertReadings>;
   force?: boolean;
@@ -794,8 +866,10 @@ export async function runMeterAlerts(input: {
   const env = input.env ?? process.env;
   const store = new MeterAlertStore(input.metadataStore.db);
   const emailsOn = Boolean(input.send) && env.ENERGYIQ_ALERT_EMAILS_ENABLED?.trim() === "true";
+  const telegram = input.telegram?.enabled ? input.telegram : undefined;
   const drain = async (run: Omit<MeterAlertRun, "emailed" | "emailFailures">): Promise<MeterAlertRun> => {
     const sent = emailsOn ? await drainMeterAlertEmails({ metadataStore: input.metadataStore, projectId: input.projectId, store, send: input.send!, env, now: input.now }) : { emailed: [], failures: 0 };
+    if (telegram) await sendTelegramMessages({ db: input.metadataStore.db, projectId: input.projectId, telegram, now: input.now });
     return { ...run, emailed: sent.emailed, emailFailures: sent.failures };
   };
   const snapshotId = input.metadataStore.energyIq.findCurrentDataSnapshot(input.projectId)?.id ?? null;
@@ -817,6 +891,22 @@ export async function runMeterAlerts(input: {
     if (emailsOn) {
       for (const email of meterAlertEmails({ changes: found, site: project.name, timezone: readings.timezone, projectId: input.projectId, ...(input.publicBaseUrl ? { publicBaseUrl: input.publicBaseUrl } : {}) })) {
         store.enqueueEmail({ projectId: input.projectId, key: email.key, audience: email.audience, subject: email.subject, text: email.text, now: input.now });
+      }
+    }
+    // Never at the cost of the check: a message that cannot be written is logged and left out.
+    if (telegram) {
+      try {
+        if (telegramChatsSet(input.metadataStore.db, input.projectId)) {
+          queueTelegramMessages({
+            db: input.metadataStore.db, projectId: input.projectId, now: input.now,
+            messages: meterAlertTelegrams({
+              changes: found, site: project.name, timezone: readings.timezone, projectId: input.projectId, watchedMeters: watchedMeterCount(readings.meters),
+              ...(input.publicBaseUrl ? { publicBaseUrl: input.publicBaseUrl } : {}),
+            }),
+          });
+        }
+      } catch (error) {
+        log.warn("telegram-failed", { project_id: input.projectId, code: error instanceof Error ? error.message.slice(0, 160) : "unknown" });
       }
     }
     return found;
