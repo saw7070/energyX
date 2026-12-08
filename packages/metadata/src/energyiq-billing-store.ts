@@ -28,6 +28,8 @@ export type EnergyIqBillingSettings = {
   nextInvoiceNumber: number;
   paymentTermsDays: number;
   paymentNote?: string;
+  /** Email each invoice to its tenant when it is issued (by hand or automatically). */
+  emailOnIssue: boolean;
   updatedBy?: string;
   updatedAt?: string;
 };
@@ -97,6 +99,37 @@ export type EnergyIqBillingInvoice = {
   issuedBy?: string;
   voidedAt?: string;
   voidedBy?: string;
+};
+
+/** Money received against an issued invoice. A mistaken one is removed; the invoice itself never changes. */
+export type EnergyIqBillingPayment = {
+  id: string;
+  projectId: string;
+  invoiceId: string;
+  amount: number;
+  /** The local date the money was received. */
+  paidOn: string;
+  /** How it was paid or its reference, e.g. "Bank transfer 8812". */
+  method?: string;
+  note?: string;
+  recordedBy: string;
+  recordedAt: string;
+};
+
+/** One attempt to email an invoice to its tenant. */
+export type EnergyIqBillingInvoiceEmail = {
+  id: string;
+  projectId: string;
+  invoiceId: string;
+  to: string;
+  status: "sent" | "failed";
+  /** "test" means the server only saved the message (email delivery in test mode). */
+  mode: "smtp" | "test";
+  /** "auto" when sent because invoices are emailed on issue; "manual" when someone pressed Email. */
+  trigger: "manual" | "auto";
+  error?: string;
+  sentBy?: string;
+  sentAt: string;
 };
 
 export type EnergyIqBillingDraftInput = {
@@ -200,11 +233,45 @@ export const initializeEnergyIqBillingSchema = (db: DatabaseSync): void => {
   `);
 };
 
+/** Migration 0062: payments received against issued invoices, and invoices emailed to tenants. */
+export const initializeEnergyIqBillingPaymentsSchema = (db: DatabaseSync): void => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS energyiq_billing_payments (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      invoice_id TEXT NOT NULL,
+      amount REAL NOT NULL,
+      paid_on TEXT NOT NULL,
+      method TEXT,
+      note TEXT,
+      recorded_by TEXT NOT NULL,
+      recorded_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_energyiq_billing_payments_invoice ON energyiq_billing_payments(project_id, invoice_id);
+    CREATE TABLE IF NOT EXISTS energyiq_billing_invoice_emails (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      invoice_id TEXT NOT NULL,
+      sent_to TEXT NOT NULL,
+      status TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      trigger TEXT NOT NULL,
+      error TEXT,
+      sent_by TEXT,
+      sent_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_energyiq_billing_invoice_emails_invoice ON energyiq_billing_invoice_emails(project_id, invoice_id);
+  `);
+  const columns = new Set((db.prepare("PRAGMA table_info(energyiq_billing_settings)").all() as Array<{ name: string }>).map((column) => column.name));
+  if (!columns.has("email_on_issue")) db.exec("ALTER TABLE energyiq_billing_settings ADD COLUMN email_on_issue INTEGER NOT NULL DEFAULT 0");
+};
+
 const MAX_ROOMS = 5_000;
 const MAX_COMMON_AREAS = 500;
 const MAX_TENANTS = 10_000;
 const MAX_METERS_PER_PLACE = 50;
 const MAX_LOGO_DATA_URL_LENGTH = 560_000; // about 400 KB of image
+const MAX_PAYMENT = 10_000_000;
 const LOGO_DATA_URL = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/u;
 const DATE = /^\d{4}-\d{2}-\d{2}$/u;
 const CURRENCY = /^[A-Z]{3}$/u;
@@ -238,24 +305,26 @@ export class EnergyIqBillingStore {
     const settings = {
       monthlyDrafts: input.monthlyDrafts === true,
       autoIssue: input.monthlyDrafts === true && input.autoIssue === true,
+      emailOnIssue: input.emailOnIssue === true,
       issuerDetails: text(input.issuerDetails, 600, true) ?? "",
       paymentNote: text(input.paymentNote, 600, true),
     };
     this.db.prepare(`
       INSERT INTO energyiq_billing_settings (
         project_id, monthly_drafts, auto_issue, currency, price_per_kwh, peak_price_per_kwh, issuer_name, issuer_details,
-        logo_data_url, invoice_prefix, next_invoice_number, payment_terms_days, payment_note, updated_by, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        logo_data_url, invoice_prefix, next_invoice_number, payment_terms_days, payment_note, email_on_issue, updated_by, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (project_id) DO UPDATE SET
         monthly_drafts = excluded.monthly_drafts, auto_issue = excluded.auto_issue, currency = excluded.currency,
         price_per_kwh = excluded.price_per_kwh, peak_price_per_kwh = excluded.peak_price_per_kwh,
         issuer_name = excluded.issuer_name, issuer_details = excluded.issuer_details, logo_data_url = excluded.logo_data_url,
         invoice_prefix = excluded.invoice_prefix, payment_terms_days = excluded.payment_terms_days,
-        payment_note = excluded.payment_note, updated_by = excluded.updated_by, updated_at = excluded.updated_at
+        payment_note = excluded.payment_note, email_on_issue = excluded.email_on_issue, updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at
     `).run(
       projectId, settings.monthlyDrafts ? 1 : 0, settings.autoIssue ? 1 : 0, currency, pricePerKwh, peakPricePerKwh ?? null,
       issuerName, settings.issuerDetails, logoDataUrl ?? null, invoicePrefix, previous?.nextInvoiceNumber ?? 1, paymentTermsDays,
-      settings.paymentNote ?? null, userId, now.toISOString(),
+      settings.paymentNote ?? null, settings.emailOnIssue ? 1 : 0, userId, now.toISOString(),
     );
     return this.getSettings(projectId)!;
   }
@@ -440,7 +509,10 @@ export class EnergyIqBillingStore {
     return this.getInvoice(projectId, invoiceId);
   }
 
-  /** Marks an issued invoice void (its number stays used) or throws a draft away. */
+  /**
+   * Marks an issued invoice void (its number stays used) or throws a draft away. An invoice with payments recorded
+   * against it is not voided until they are removed, so money received is never left on a void invoice.
+   */
   voidInvoice(projectId: string, invoiceId: string, userId: string, now = new Date()): void {
     const invoice = this.getInvoice(projectId, invoiceId);
     if (invoice.status === "void") return;
@@ -448,8 +520,91 @@ export class EnergyIqBillingStore {
       this.db.prepare("DELETE FROM energyiq_billing_invoices WHERE project_id = ? AND id = ?").run(projectId, invoiceId);
       return;
     }
+    if (this.listPayments(projectId, { invoiceId }).length > 0) throw new Error("ENERGYIQ_BILLING_INVOICE_HAS_PAYMENTS_CONFLICT");
     this.db.prepare("UPDATE energyiq_billing_invoices SET status = 'void', voided_at = ?, voided_by = ? WHERE project_id = ? AND id = ?")
       .run(now.toISOString(), userId, projectId, invoiceId);
+  }
+
+  /** Payments for the site, one invoice, or a month's invoices, oldest first. */
+  listPayments(projectId: string, filter: { invoiceId?: string; periodKey?: string } = {}): EnergyIqBillingPayment[] {
+    const rows = filter.invoiceId
+      ? this.db.prepare("SELECT * FROM energyiq_billing_payments WHERE project_id = ? AND invoice_id = ? ORDER BY paid_on, recorded_at, id").all(projectId, filter.invoiceId)
+      : filter.periodKey
+        ? this.db.prepare(`
+            SELECT p.* FROM energyiq_billing_payments p
+            JOIN energyiq_billing_invoices i ON i.project_id = p.project_id AND i.id = p.invoice_id
+            WHERE p.project_id = ? AND i.period_key = ? ORDER BY p.paid_on, p.recorded_at, p.id
+          `).all(projectId, filter.periodKey)
+        : this.db.prepare("SELECT * FROM energyiq_billing_payments WHERE project_id = ? ORDER BY paid_on, recorded_at, id").all(projectId);
+    return (rows as Array<Record<string, unknown>>).map(mapPayment);
+  }
+
+  /**
+   * Records money received against an issued invoice: a positive amount in cents, no more than is still owed, on a
+   * real date. Drafts and void invoices take no payments.
+   */
+  recordPayment(projectId: string, invoiceId: string, input: Record<string, unknown>, userId: string, now = new Date()): EnergyIqBillingPayment {
+    const amount = typeof input.amount === "number" || typeof input.amount === "string" ? Number(input.amount) : Number.NaN;
+    if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_PAYMENT || Math.abs(Math.round(amount * 100) - amount * 100) > 1e-6) {
+      throw new Error("ENERGYIQ_BILLING_PAYMENT_AMOUNT_INVALID");
+    }
+    const paidOn = date(input.paidOn, "ENERGYIQ_BILLING_PAYMENT_DATE_INVALID");
+    if (!paidOn) throw new Error("ENERGYIQ_BILLING_PAYMENT_DATE_INVALID");
+    const method = text(input.method, 120);
+    const note = text(input.note, 500, true);
+    const id = `billing-payment-${randomUUID()}`;
+    this.transaction(() => {
+      const invoice = this.getInvoice(projectId, invoiceId);
+      if (invoice.status !== "issued") throw new Error("ENERGYIQ_BILLING_INVOICE_NOT_ISSUED_CONFLICT");
+      const paidCents = this.listPayments(projectId, { invoiceId }).reduce((sum, payment) => sum + Math.round(payment.amount * 100), 0);
+      if (Math.round(amount * 100) > Math.round(invoice.amount * 100) - paidCents) throw new Error("ENERGYIQ_BILLING_PAYMENT_OVER_OUTSTANDING_INVALID");
+      this.db.prepare(`
+        INSERT INTO energyiq_billing_payments (id, project_id, invoice_id, amount, paid_on, method, note, recorded_by, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, projectId, invoiceId, Math.round(amount * 100) / 100, paidOn, method ?? null, note ?? null, userId, now.toISOString());
+    });
+    return this.findOne<EnergyIqBillingPayment>("energyiq_billing_payments", projectId, id, mapPayment, "ENERGYIQ_BILLING_PAYMENT_NOT_FOUND");
+  }
+
+  /** Removes a payment recorded by mistake, returning it. */
+  deletePayment(projectId: string, paymentId: string): EnergyIqBillingPayment {
+    const payment = this.findOne<EnergyIqBillingPayment>("energyiq_billing_payments", projectId, paymentId, mapPayment, "ENERGYIQ_BILLING_PAYMENT_NOT_FOUND");
+    this.db.prepare("DELETE FROM energyiq_billing_payments WHERE project_id = ? AND id = ?").run(projectId, paymentId);
+    return payment;
+  }
+
+  /** Emails of the site's invoices (or a month's), oldest first. */
+  listInvoiceEmails(projectId: string, filter: { invoiceId?: string; periodKey?: string } = {}): EnergyIqBillingInvoiceEmail[] {
+    const rows = filter.invoiceId
+      ? this.db.prepare("SELECT * FROM energyiq_billing_invoice_emails WHERE project_id = ? AND invoice_id = ? ORDER BY sent_at, rowid").all(projectId, filter.invoiceId)
+      : filter.periodKey
+        ? this.db.prepare(`
+            SELECT e.* FROM energyiq_billing_invoice_emails e
+            JOIN energyiq_billing_invoices i ON i.project_id = e.project_id AND i.id = e.invoice_id
+            WHERE e.project_id = ? AND i.period_key = ? ORDER BY e.sent_at, e.rowid
+          `).all(projectId, filter.periodKey)
+        : this.db.prepare("SELECT * FROM energyiq_billing_invoice_emails WHERE project_id = ? ORDER BY sent_at, rowid").all(projectId);
+    return (rows as Array<Record<string, unknown>>).map(mapInvoiceEmail);
+  }
+
+  recordInvoiceEmail(
+    projectId: string,
+    invoiceId: string,
+    input: { to: string; status: "sent" | "failed"; mode: "smtp" | "test"; trigger: "manual" | "auto"; error?: string; userId?: string },
+    now = new Date(),
+  ): EnergyIqBillingInvoiceEmail {
+    const id = `billing-email-${randomUUID()}`;
+    this.db.prepare(`
+      INSERT INTO energyiq_billing_invoice_emails (id, project_id, invoice_id, sent_to, status, mode, trigger, error, sent_by, sent_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, projectId, invoiceId, input.to.slice(0, 200), input.status, input.mode, input.trigger, input.error?.slice(0, 200) ?? null,
+      input.userId ?? null, now.toISOString());
+    return this.findOne<EnergyIqBillingInvoiceEmail>("energyiq_billing_invoice_emails", projectId, id, mapInvoiceEmail, "ENERGYIQ_BILLING_EMAIL_NOT_FOUND");
+  }
+
+  /** Whether the invoice has already gone out by email (or been saved, in test mode). */
+  wasInvoiceEmailed(projectId: string, invoiceId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM energyiq_billing_invoice_emails WHERE project_id = ? AND invoice_id = ? AND status = 'sent' LIMIT 1").get(projectId, invoiceId));
   }
 
   /** Sites whose month's invoices are prepared automatically. */
@@ -554,6 +709,7 @@ const mapSettings = (row: Record<string, unknown>): EnergyIqBillingSettings => (
   nextInvoiceNumber: Number(row.next_invoice_number),
   paymentTermsDays: Number(row.payment_terms_days),
   ...(optionalString(row.payment_note) ? { paymentNote: String(row.payment_note) } : {}),
+  emailOnIssue: Number(row.email_on_issue) === 1,
   ...(optionalString(row.updated_by) ? { updatedBy: String(row.updated_by) } : {}),
   ...(optionalString(row.updated_at) ? { updatedAt: String(row.updated_at) } : {}),
 });
@@ -616,4 +772,29 @@ const mapInvoice = (row: Record<string, unknown>): EnergyIqBillingInvoice => ({
   ...(optionalString(row.issued_by) ? { issuedBy: String(row.issued_by) } : {}),
   ...(optionalString(row.voided_at) ? { voidedAt: String(row.voided_at) } : {}),
   ...(optionalString(row.voided_by) ? { voidedBy: String(row.voided_by) } : {}),
+});
+
+const mapPayment = (row: Record<string, unknown>): EnergyIqBillingPayment => ({
+  id: String(row.id),
+  projectId: String(row.project_id),
+  invoiceId: String(row.invoice_id),
+  amount: Number(row.amount),
+  paidOn: String(row.paid_on),
+  ...(optionalString(row.method) ? { method: String(row.method) } : {}),
+  ...(optionalString(row.note) ? { note: String(row.note) } : {}),
+  recordedBy: String(row.recorded_by),
+  recordedAt: String(row.recorded_at),
+});
+
+const mapInvoiceEmail = (row: Record<string, unknown>): EnergyIqBillingInvoiceEmail => ({
+  id: String(row.id),
+  projectId: String(row.project_id),
+  invoiceId: String(row.invoice_id),
+  to: String(row.sent_to),
+  status: row.status === "sent" ? "sent" : "failed",
+  mode: row.mode === "smtp" ? "smtp" : "test",
+  trigger: row.trigger === "auto" ? "auto" : "manual",
+  ...(optionalString(row.error) ? { error: String(row.error) } : {}),
+  ...(optionalString(row.sent_by) ? { sentBy: String(row.sent_by) } : {}),
+  sentAt: String(row.sent_at),
 });

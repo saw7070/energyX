@@ -11,7 +11,8 @@ import { environmentSubject, stagingEmailAllowed } from "../deployment-environme
  * outbox folder instead, so a test server never emails a customer. Without SMTP settings nothing is sent.
  */
 export type MailAttachment = { filename: string; content: Buffer; contentType: string };
-export type MailMessage = { to: string[]; subject: string; text: string; html?: string; attachments?: MailAttachment[] };
+/** fromName shows the message as from someone else (e.g. a site's invoice issuer) at the server's own address. */
+export type MailMessage = { to: string[]; subject: string; text: string; html?: string; attachments?: MailAttachment[]; fromName?: string };
 export type MailDelivery = {
   mode: "smtp" | "test" | "off";
   send(message: MailMessage): Promise<void>;
@@ -50,7 +51,7 @@ export const createMailDelivery = (env: Record<string, string | undefined> = pro
       if (message.to.length === 0) return;
       // Recipients are blind-copied so a report sent to several people does not share their addresses.
       await transport.sendMail({
-        from: smtp.from,
+        from: message.fromName ? { name: message.fromName, address: senderAddress(smtp.from) } : smtp.from,
         to: smtp.from,
         bcc: message.to,
         subject: message.subject,
@@ -70,6 +71,7 @@ const writeToOutbox = (outbox: string, message: MailMessage): void => {
   const folder = join(outbox, `${stamp}-${slug}`);
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "message.json"), JSON.stringify({
+    ...(message.fromName ? { fromName: message.fromName } : {}),
     to: message.to,
     subject: message.subject,
     text: message.text,
@@ -89,6 +91,9 @@ const pruneOutbox = (outbox: string): void => {
     // Pruning is housekeeping; a failure here must not lose the message just written.
   }
 };
+
+/** The bare address of a sender setting such as "EnergyX <alerts@example.com>". */
+const senderAddress = (from: string): string => /<([^<>\s]+)>/u.exec(from)?.[1] ?? from.trim();
 
 const safeFileName = (name: string): string => name.replace(/[^\w.\- ]+/gu, "_").slice(0, 120) || "attachment";
 

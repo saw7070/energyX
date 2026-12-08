@@ -10,6 +10,7 @@ import type {
 } from "@datafoundry/metadata";
 
 import {
+  billingDates,
   calculateBilling,
   type BillingRate,
   type BillingResult,
@@ -49,6 +50,10 @@ export type BillingMonthView = {
   currency: string;
   /** The site's peak hours used for peak prices (empty without a time-of-day price or rate). */
   peakWindows: EnergyPeakWindow[];
+  /** The site's rate makes public holidays off-peak all day (only when peak prices apply). */
+  holidaysOffPeak: boolean;
+  /** The month's public holidays from the site's operating calendar, charged off-peak all day. */
+  offPeakHolidays: string[];
   calculation: Omit<BillingResult, "readingIssues"> & { readingIssues: BillingReadingIssue[] };
   /** Days of the month whose readings may still come in (today and later). */
   openDays: number;
@@ -62,6 +67,9 @@ export type BillingInvoiceDetails = {
   tenant: { name: string; email?: string; phone?: string; roomName: string; beds: number };
   bill: TenantBill;
   peakWindows: EnergyPeakWindow[];
+  /** Public holidays were off-peak all day; offPeakHolidays are the ones in this bill's days. */
+  holidaysOffPeak?: boolean;
+  offPeakHolidays?: string[];
   readingIssues: BillingReadingIssue[];
   paymentNote?: string;
 };
@@ -101,6 +109,45 @@ export const sitePeakWindows = (metadataStore: MetadataStore, projectId: string,
     from: window.from,
     to: window.to,
   }));
+
+/** Whether the site's published rate makes public holidays off-peak all day. */
+export const siteHolidaysOffPeak = (metadataStore: MetadataStore, projectId: string, date: string): boolean =>
+  activeTariffEntry(metadataStore, projectId, date)?.time_of_use?.holidays_off_peak === true;
+
+/**
+ * The public holidays between two local dates in the site's published operating calendar (its site-wide entries).
+ * Dates the calendar does not cover are simply not holidays.
+ */
+export const sitePublicHolidays = (metadataStore: MetadataStore, projectId: string, from: string, to: string): string[] => {
+  const policy = metadataStore.energyIq.operationalPolicy;
+  const version = policy.getActivePolicyVersions(projectId).business_calendar_version;
+  if (!version) return [];
+  let entries;
+  try {
+    entries = policy.getOperatingCalendar(version).entries.filter((entry) => entry.owner.kind === "project");
+  } catch {
+    return [];
+  }
+  return billingDates(from, to).filter((date) => {
+    const entry = entries
+      .filter((candidate) => candidate.effective_from.slice(0, 10) <= date && (!candidate.effective_to || date < candidate.effective_to.slice(0, 10)))
+      .sort((left, right) => left.effective_from.localeCompare(right.effective_from))
+      .at(-1);
+    return entry?.exceptions?.some((exception) => exception.date === date && exception.classification === "public_holiday") ?? false;
+  });
+};
+
+/** The same use with nothing counted as peak on the given dates. */
+export const withOffPeakDates = (
+  use: Map<string, Map<string, MeterDayUse>>,
+  dates: ReadonlySet<string>,
+): Map<string, Map<string, MeterDayUse>> => {
+  if (dates.size === 0) return use;
+  return new Map([...use].map(([meterId, days]) => [
+    meterId,
+    new Map([...days].map(([date, day]) => [date, dates.has(date) ? { ...day, peakKwh: 0 } : day])),
+  ]));
+};
 
 /** Defaults for a site that has not set billing up yet: its rate's currency and price. */
 export const billingDefaults = (metadataStore: MetadataStore, projectId: string, today: string): { currency: string; pricePerKwh: number | null } => {
@@ -173,8 +220,11 @@ export const calculateBillingMonth = async (input: {
   const wantsPeak = settings.peakPricePerKwh !== undefined || setup.tenants.some((tenant) => tenant.peakPricePerKwh !== undefined);
   const peakWindows = wantsPeak ? sitePeakWindows(input.metadataStore, input.projectId, input.month.to) : [];
   const peak = peakWindows.length > 0;
+  // With a rate that makes public holidays off-peak, use on the site's public holidays is charged off-peak all day.
+  const holidaysOffPeak = peak && siteHolidaysOffPeak(input.metadataStore, input.projectId, input.month.to);
+  const offPeakHolidays = holidaysOffPeak ? sitePublicHolidays(input.metadataStore, input.projectId, input.month.from, input.month.to) : [];
   const meterIds = [...new Set([...setup.rooms, ...setup.commonAreas].flatMap((place) => place.meterIds))];
-  const use = await (input.readUse ?? readBillingMeterUse)({ ...input, meterIds, peakWindows });
+  const use = withOffPeakDates(await (input.readUse ?? readBillingMeterUse)({ ...input, meterIds, peakWindows }), new Set(offPeakHolidays));
   const result = calculateBilling({
     periodFrom: input.month.from,
     periodTo: input.month.to,
@@ -215,6 +265,8 @@ export const calculateBillingMonth = async (input: {
     month: input.month,
     currency: settings.currency,
     peakWindows,
+    holidaysOffPeak,
+    offPeakHolidays,
     calculation: { ...result, readingIssues },
     openDays,
   };
@@ -246,6 +298,9 @@ export const prepareBillingMonth = async (input: Parameters<typeof calculateBill
       },
       bill,
       peakWindows: view.peakWindows,
+      ...(view.holidaysOffPeak
+        ? { holidaysOffPeak: true, offPeakHolidays: view.offPeakHolidays.filter((day) => day >= bill.from && day <= bill.to) }
+        : {}),
       readingIssues: view.calculation.readingIssues
         .filter((issue) => meters.has(issue.meterId))
         .map((issue) => ({

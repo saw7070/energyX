@@ -113,9 +113,11 @@ import type {
 import { ConfigApiError as ConfigApiErrorClass } from "./types";
 import type {
   EnergyBillingCommonAreaInputDto,
+  EnergyBillingEmailResultDto,
   EnergyBillingInvoiceDto,
   EnergyBillingMonthDto,
   EnergyBillingOverviewDto,
+  EnergyBillingPaymentInputDto,
   EnergyBillingRoomInputDto,
   EnergyBillingSettingsInputDto,
   EnergyBillingTenantInputDto,
@@ -435,11 +437,24 @@ export const configApi = {
   prepareEnergyBillingMonth(projectId: string, month: string): Promise<EnergyBillingMonthDto> {
     return requestEnvelope<EnergyBillingMonthDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/months/${encodeURIComponent(month)}/prepare`, { method: "POST" });
   },
-  issueEnergyBillingInvoices(projectId: string, month: string, invoiceIds?: string[]): Promise<{ invoices: EnergyBillingInvoiceDto[] }> {
-    return requestEnvelope<{ invoices: EnergyBillingInvoiceDto[] }>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/months/${encodeURIComponent(month)}/issue`, { method: "POST", body: JSON.stringify(invoiceIds ? { invoiceIds } : {}) });
+  /** Issues the month's drafts; when the site emails invoices on issue, `email` says what was sent. */
+  issueEnergyBillingInvoices(projectId: string, month: string, invoiceIds?: string[]): Promise<{ invoices: EnergyBillingInvoiceDto[]; email?: EnergyBillingEmailResultDto }> {
+    return requestEnvelope<{ invoices: EnergyBillingInvoiceDto[]; email?: EnergyBillingEmailResultDto }>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/months/${encodeURIComponent(month)}/issue`, { method: "POST", body: JSON.stringify(invoiceIds ? { invoiceIds } : {}) });
   },
   voidEnergyBillingInvoice(projectId: string, invoiceId: string): Promise<{ invoices: EnergyBillingInvoiceDto[] }> {
     return requestEnvelope<{ invoices: EnergyBillingInvoiceDto[] }>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/invoices/${encodeURIComponent(invoiceId)}/void`, { method: "POST" });
+  },
+  recordEnergyBillingPayment(projectId: string, invoiceId: string, body: EnergyBillingPaymentInputDto): Promise<{ invoices: EnergyBillingInvoiceDto[] }> {
+    return requestEnvelope<{ invoices: EnergyBillingInvoiceDto[] }>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/invoices/${encodeURIComponent(invoiceId)}/payments`, { method: "POST", body: JSON.stringify(body) });
+  },
+  deleteEnergyBillingPayment(projectId: string, invoiceId: string, paymentId: string): Promise<{ invoices: EnergyBillingInvoiceDto[] }> {
+    return requestEnvelope<{ invoices: EnergyBillingInvoiceDto[] }>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing/invoices/${encodeURIComponent(invoiceId)}/payments/${encodeURIComponent(paymentId)}`, { method: "DELETE" });
+  },
+  /** Emails one issued invoice, or every issued invoice of a month, to its tenant. */
+  emailEnergyBillingInvoices(projectId: string, target: { invoiceId: string } | { month: string }): Promise<{ invoices: EnergyBillingInvoiceDto[]; email: EnergyBillingEmailResultDto }> {
+    const base = `/api/v1/energy/projects/${encodeURIComponent(projectId)}/billing`;
+    const path = "invoiceId" in target ? `${base}/invoices/${encodeURIComponent(target.invoiceId)}/email` : `${base}/months/${encodeURIComponent(target.month)}/email`;
+    return requestEnvelope<{ invoices: EnergyBillingInvoiceDto[]; email: EnergyBillingEmailResultDto }>(path, { method: "POST" });
   },
   /** One invoice, or a month's issued invoices (with drafts when asked), as a PDF. */
   async downloadEnergyBillingPdf(projectId: string, target: { invoiceId: string } | { month: string; drafts?: boolean }): Promise<{ blob: Blob; filename: string }> {

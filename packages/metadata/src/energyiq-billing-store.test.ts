@@ -24,8 +24,9 @@ describe("EnergyIQ billing store", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("is created by migration 0061", () => {
+  it("is created by migrations 0061 and 0062", () => {
     expect(metadata.db.prepare("SELECT id FROM schema_migrations WHERE id = '0061_energyiq_tenant_billing'").get()).toBeTruthy();
+    expect(metadata.db.prepare("SELECT id FROM schema_migrations WHERE id = '0062_energyiq_billing_payments'").get()).toBeTruthy();
   });
 
   it("keeps a site's billing settings and checks them", () => {
@@ -37,7 +38,9 @@ describe("EnergyIQ billing store", () => {
       nextInvoiceNumber: 1, paymentTermsDays: 14, monthlyDrafts: false,
       // Issuing automatically only applies to automatic monthly drafts.
       autoIssue: false,
+      emailOnIssue: false,
     });
+    expect(billing.saveSettings("site-a", { ...SETTINGS, emailOnIssue: true }, "user-1").emailOnIssue).toBe(true);
     expect(billing.saveSettings("site-a", { ...SETTINGS, monthlyDrafts: true, autoIssue: true, peakPricePerKwh: 0.5 }, "user-1"))
       .toMatchObject({ monthlyDrafts: true, autoIssue: true, peakPricePerKwh: 0.5 });
     expect(billing.listMonthlyDraftProjects()).toEqual(["site-a"]);
@@ -115,5 +118,54 @@ describe("EnergyIQ billing store", () => {
     expect(billing.findRun("site-a", "2026-11")).toBeUndefined();
     billing.recordRun("site-a", "2026-11", "prepared:2");
     expect(billing.findRun("site-a", "2026-11")).toMatchObject({ outcome: "prepared:2" });
+  });
+
+  it("records payments against issued invoices only, never more than is owed, and keeps them off void invoices", () => {
+    const billing = metadata.energyIq.billing;
+    billing.saveSettings("site-a", SETTINGS, "user-1");
+    const room = billing.saveRoom("site-a", { name: "Room 1", meterIds: ["m1"] });
+    const tenant = billing.saveTenant("site-a", { name: "Aisha", roomId: room.id, moveIn: "2026-11-01" });
+    const [draft] = billing.replaceDrafts("site-a", "2026-11", [{ tenantId: tenant.id, periodFrom: "2026-11-01", periodTo: "2026-11-30", currency: "MYR", amount: 100.5, details: {} }]);
+    expect(() => billing.recordPayment("site-a", draft!.id, { amount: 10, paidOn: "2026-12-02" }, "user-1")).toThrow("ENERGYIQ_BILLING_INVOICE_NOT_ISSUED_CONFLICT");
+    const invoice = billing.issueInvoice("site-a", draft!.id, "user-1", "2026-12-01");
+
+    const first = billing.recordPayment("site-a", invoice.id, { amount: "60.25", paidOn: "2026-12-02", method: " Bank  transfer 8812 ", note: "First part" }, "user-1");
+    expect(first).toMatchObject({ invoiceId: invoice.id, amount: 60.25, paidOn: "2026-12-02", method: "Bank transfer 8812", note: "First part", recordedBy: "user-1" });
+    expect(() => billing.recordPayment("site-a", invoice.id, { amount: 40.26, paidOn: "2026-12-03" }, "u")).toThrow("ENERGYIQ_BILLING_PAYMENT_OVER_OUTSTANDING_INVALID");
+    expect(() => billing.recordPayment("site-a", invoice.id, { amount: 0, paidOn: "2026-12-03" }, "u")).toThrow("ENERGYIQ_BILLING_PAYMENT_AMOUNT_INVALID");
+    expect(() => billing.recordPayment("site-a", invoice.id, { amount: 1.234, paidOn: "2026-12-03" }, "u")).toThrow("ENERGYIQ_BILLING_PAYMENT_AMOUNT_INVALID");
+    expect(() => billing.recordPayment("site-a", invoice.id, { amount: 1, paidOn: "2026-02-30" }, "u")).toThrow("ENERGYIQ_BILLING_PAYMENT_DATE_INVALID");
+    const second = billing.recordPayment("site-a", invoice.id, { amount: 40.25, paidOn: "2026-12-03" }, "user-2");
+    expect(billing.listPayments("site-a", { invoiceId: invoice.id }).map((payment) => payment.amount)).toEqual([60.25, 40.25]);
+    expect(billing.listPayments("site-a", { periodKey: "2026-11" })).toHaveLength(2);
+    expect(billing.listPayments("site-a", { periodKey: "2026-10" })).toEqual([]);
+    expect(billing.listPayments("site-b")).toEqual([]);
+
+    // Recording a payment leaves the issued invoice exactly as it was.
+    expect(billing.getInvoice("site-a", invoice.id)).toEqual(invoice);
+
+    // An invoice with payments is not voided until they are removed.
+    expect(() => billing.voidInvoice("site-a", invoice.id, "user-1")).toThrow("ENERGYIQ_BILLING_INVOICE_HAS_PAYMENTS_CONFLICT");
+    expect(() => billing.deletePayment("site-b", second.id)).toThrow("ENERGYIQ_BILLING_PAYMENT_NOT_FOUND");
+    expect(billing.deletePayment("site-a", second.id).id).toBe(second.id);
+    billing.deletePayment("site-a", first.id);
+    billing.voidInvoice("site-a", invoice.id, "user-1");
+    expect(() => billing.recordPayment("site-a", invoice.id, { amount: 1, paidOn: "2026-12-03" }, "u")).toThrow("ENERGYIQ_BILLING_INVOICE_NOT_ISSUED_CONFLICT");
+  });
+
+  it("remembers which invoices were emailed", () => {
+    const billing = metadata.energyIq.billing;
+    billing.saveSettings("site-a", SETTINGS, "user-1");
+    const room = billing.saveRoom("site-a", { name: "Room 1", meterIds: ["m1"] });
+    const tenant = billing.saveTenant("site-a", { name: "Aisha", roomId: room.id, moveIn: "2026-11-01" });
+    const [draft] = billing.replaceDrafts("site-a", "2026-11", [{ tenantId: tenant.id, periodFrom: "2026-11-01", periodTo: "2026-11-30", currency: "MYR", amount: 10, details: {} }]);
+    expect(billing.wasInvoiceEmailed("site-a", draft!.id)).toBe(false);
+    billing.recordInvoiceEmail("site-a", draft!.id, { to: "aisha@example.com", status: "failed", mode: "smtp", trigger: "auto", error: "SMTP down" });
+    expect(billing.wasInvoiceEmailed("site-a", draft!.id)).toBe(false);
+    billing.recordInvoiceEmail("site-a", draft!.id, { to: "aisha@example.com", status: "sent", mode: "test", trigger: "manual", userId: "user-1" });
+    expect(billing.wasInvoiceEmailed("site-a", draft!.id)).toBe(true);
+    expect(billing.listInvoiceEmails("site-a", { periodKey: "2026-11" }).map((email) => [email.status, email.mode, email.trigger, email.error ?? null, email.sentBy ?? null]))
+      .toEqual([["failed", "smtp", "auto", "SMTP down", null], ["sent", "test", "manual", null, "user-1"]]);
+    expect(billing.listInvoiceEmails("site-b")).toEqual([]);
   });
 });

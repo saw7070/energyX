@@ -7,9 +7,11 @@ import {
   configApi,
   ConfigApiError,
   type EnergyBillingCommonAreaDto,
+  type EnergyBillingEmailResultDto,
   type EnergyBillingInvoiceDto,
   type EnergyBillingMonthDto,
   type EnergyBillingOverviewDto,
+  type EnergyBillingPaymentDto,
   type EnergyBillingRoomDto,
   type EnergyBillingTenantDto,
 } from "../../../lib/config-api";
@@ -19,18 +21,51 @@ import type { Translate, Translations } from "./energyiq-messages";
 import { friendlyErrorMessage } from "./friendly-error";
 import { EnergyIcon } from "./icons";
 import {
-  areaDraft, areaInput, areaProblems, billingMonthChoices, MAX_LOGO_BYTES, meterNames, readFileAsDataUrl, roomDraft, roomInput,
-  roomProblems, settingsDraft, settingsInput, settingsProblems, tenantDraft, tenantInput, tenantProblems,
-  type AreaDraft, type RoomDraft, type SettingsDraft, type TenantDraft,
+  areaDraft, areaInput, areaProblems, billingMonthChoices, invoiceEmailAddress, MAX_LOGO_BYTES, meterNames, monthPaymentTotals, paymentDraft,
+  paymentInput, paymentProblems, readFileAsDataUrl, roomDraft, roomInput, roomProblems, settingsDraft, settingsInput, settingsProblems,
+  tenantDraft, tenantInput, tenantProblems,
+  type AreaDraft, type PaymentDraft, type RoomDraft, type SettingsDraft, type TenantDraft,
 } from "./site-billing-model";
 import { siteBillingMessages } from "./site-billing-messages";
 import { pickerFrom, type Picker, type SiteChangeInformation } from "./site-changes-model";
 import styles from "./site-billing.module.css";
 
-type Section = "invoices" | "tenants" | "rooms" | "settings";
+type Section = "invoices" | "outstanding" | "tenants" | "rooms" | "settings";
 type T = Translate<BillingMessageKey>;
 type BillingMessageKey = typeof siteBillingMessages extends Translations<infer K> ? K : never;
-type Run = <R>(action: () => Promise<R>, done?: string) => Promise<R | undefined>;
+type Run = <R>(action: () => Promise<R>, done?: string | ((result: R) => string)) => Promise<R | undefined>;
+
+/** Billing refusals worth saying in their own words rather than as a general failure. */
+const BILLING_ERRORS: Array<[RegExp, BillingMessageKey]> = [
+  [/ENERGYIQ_BILLING_PAYMENT_OVER_OUTSTANDING/, "errPaymentTooMuch"],
+  [/ENERGYIQ_BILLING_PAYMENT_DATE_INVALID/, "errPaymentDate"],
+  [/ENERGYIQ_BILLING_INVOICE_HAS_PAYMENTS/, "errHasPayments"],
+  [/ENERGYIQ_BILLING_EMAIL_NOT_SET_UP/, "emailOff"],
+];
+const billingError = (reason: unknown, t: T): string | null => {
+  const text = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "";
+  const match = BILLING_ERRORS.find(([pattern]) => pattern.test(text));
+  return match ? t(match[1]) : null;
+};
+
+const money = (currency: string, value: number) => `${currency} ${value.toLocaleString("en-SG", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+/** A stored instant as the reader's local calendar date. */
+const localDay = (instant: string) => {
+  const at = new Date(instant);
+  return `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
+};
+
+/** One sentence on what happened when invoices were emailed. */
+const emailNotice = (result: EnergyBillingEmailResultDto, t: T): string => {
+  if (result.mode === "off") return t("emailOffAfterIssue");
+  const sent = result.sent.length;
+  const parts = [
+    sent === 0 ? "" : result.mode === "test" ? (sent === 1 ? t("emailSavedOne") : t("emailSaved", { count: sent })) : (sent === 1 ? t("emailSentOne") : t("emailSent", { count: sent })),
+    result.noEmail.length ? t("emailNoAddressList", { names: result.noEmail.map(item => item.tenantName).join(", ") }) : "",
+    result.failed.length ? t("emailFailedList", { names: result.failed.map(item => item.tenantName).join(", ") }) : "",
+  ];
+  return parts.filter(Boolean).join(" ");
+};
 
 /**
  * Facility → Billing: bill tenants for their rooms' electricity from the site's readings. Settings (who bills and at
@@ -83,10 +118,11 @@ export function SiteBillingView({ projectId, data, picker, onChange }: {
     setNotice(null);
     try {
       const result = await action();
-      if (done) setNotice(done);
+      const message = typeof done === "function" ? done(result) : done;
+      if (message) setNotice(message);
       return result;
     } catch (reason) {
-      setError(friendlyErrorMessage(reason, { fallback: t("saveFailed") }));
+      setError(billingError(reason, t) ?? friendlyErrorMessage(reason, { fallback: t("saveFailed") }));
       return undefined;
     } finally {
       setBusy(false);
@@ -97,7 +133,10 @@ export function SiteBillingView({ projectId, data, picker, onChange }: {
     if (next) onChange(next);
     return Boolean(next);
   };
-  const sections: Array<[Section, string]> = [["invoices", t("sectionInvoices")], ["tenants", t("sectionTenants")], ["rooms", t("sectionRooms")], ["settings", t("sectionSettings")]];
+  const sections: Array<[Section, string]> = [
+    ["invoices", t("sectionInvoices")], ...(data.settings ? [["outstanding", t("sectionOutstanding")] as [Section, string]] : []),
+    ["tenants", t("sectionTenants")], ["rooms", t("sectionRooms")], ["settings", t("sectionSettings")],
+  ];
   return (
     <section className={styles.panel} aria-label={t("title")}>
       <header className={styles.header}>
@@ -117,6 +156,7 @@ export function SiteBillingView({ projectId, data, picker, onChange }: {
         onSave={(input, id) => save(() => configApi.saveEnergyBillingItem(projectId, "tenants", input, id))}
         onRemove={id => save(() => configApi.deleteEnergyBillingItem(projectId, "tenants", id), t("removed"))} />}
       {section === "invoices" && data.settings && <InvoicesSection projectId={projectId} data={data} picker={picker} busy={busy} run={run} t={t} />}
+      {section === "outstanding" && data.settings && <OutstandingSection projectId={projectId} data={data} onChange={onChange} t={t} />}
     </section>
   );
 }
@@ -173,7 +213,7 @@ function SettingsSection({ data, busy, onSave, t }: { data: EnergyBillingOvervie
         <Field label={hasPeak ? t("priceOffPeak") : t("price")} hint={t("priceHint")} problem={shown.includes("price") ? t("problemPrice") : null}>
           <input inputMode="decimal" value={draft.price} onChange={event => set({ price: event.target.value })} aria-invalid={shown.includes("price")} />
         </Field>
-        {hasPeak && <Field label={t("pricePeak")} hint={t("peakHint", { hours: peakHours })} problem={shown.includes("peakPrice") ? t("problemPrice") : null}>
+        {hasPeak && <Field label={t("pricePeak")} hint={data.siteHolidaysOffPeak ? t("peakHintWithHolidays", { hours: peakHours }) : t("peakHint", { hours: peakHours })} problem={shown.includes("peakPrice") ? t("problemPrice") : null}>
           <input inputMode="decimal" value={draft.peakPrice} onChange={event => set({ peakPrice: event.target.value })} aria-invalid={shown.includes("peakPrice")} />
         </Field>}
         <Field label={t("invoicePrefix")} hint={t("nextNumber", { number: next })}>
@@ -190,6 +230,9 @@ function SettingsSection({ data, busy, onSave, t }: { data: EnergyBillingOvervie
         <span><strong>{t("monthlyDrafts")}</strong><small className={styles.hint}>{t("monthlyDraftsHint")}</small></span></label>
       <label className={styles.check}><input type="checkbox" checked={draft.monthlyDrafts && draft.autoIssue} disabled={!draft.monthlyDrafts} onChange={event => set({ autoIssue: event.target.checked })} />
         <span><strong>{t("autoIssue")}</strong><small className={styles.hint}>{t("autoIssueHint")}</small></span></label>
+      <label className={styles.check}><input type="checkbox" checked={draft.emailOnIssue} onChange={event => set({ emailOnIssue: event.target.checked })} />
+        <span><strong>{t("emailOnIssue")}</strong><small className={styles.hint}>{t("emailOnIssueHint")}</small>
+          {data.emailMode !== "smtp" && <small className={styles.hint}>{data.emailMode === "test" ? t("emailTestMode") : t("emailOff")}</small>}</span></label>
       <div className={styles.actions}><button type="submit" className={styles.primary} disabled={busy}>{t("save")}</button></div>
     </form>
   );
@@ -372,26 +415,36 @@ function TenantForm({ initial, rooms, busy, onCancel, onSave, t }: { initial: Te
   </form>;
 }
 
+type InvoiceConfirm =
+  | { kind: "issue" }
+  | { kind: "void"; invoice: EnergyBillingInvoiceDto; name: string }
+  | { kind: "emailOne"; invoice: EnergyBillingInvoiceDto; name: string; email: string }
+  | { kind: "emailAll" }
+  | { kind: "removePayment"; invoice: EnergyBillingInvoiceDto; payment: EnergyBillingPaymentDto };
+
 function InvoicesSection({ projectId, data, picker, busy, run, t }: { projectId: string; data: EnergyBillingOverviewDto; picker: Picker; busy: boolean; run: Run; t: T }) {
   const { locale } = useEnergyIqLocale();
   const choices = useMemo(() => billingMonthChoices(data.today, data.months.map(month => month.key)), [data.today, data.months]);
   const [month, setMonth] = useState(choices.preferred);
   const [view, setView] = useState<EnergyBillingMonthDto | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<{ kind: "issue" } | { kind: "void"; invoice: EnergyBillingInvoiceDto; name: string } | null>(null);
+  const [confirm, setConfirm] = useState<InvoiceConfirm | null>(null);
+  const [paying, setPaying] = useState<string | null>(null);
   const names = useMemo(() => meterNames(picker), [picker]);
   useEffect(() => {
     let live = true;
     setView(null);
     setFailed(null);
+    setPaying(null);
     configApi.getEnergyBillingMonth(projectId, month)
       .then(next => { if (live) setView(next); })
       .catch(reason => { if (live) setFailed(friendlyErrorMessage(reason, { fallback: t("monthFailed") })); });
     return () => { live = false; };
   }, [projectId, month, t]);
   const monthLabel = (key: string) => new Date(`${key}-01T00:00:00Z`).toLocaleDateString(locale === "zh-Hans" ? "zh-CN" : locale === "ms" ? "ms-MY" : "en-SG", { month: "long", year: "numeric", timeZone: "UTC" });
-  const money = (value: number) => `${view?.currency ?? ""} ${value.toLocaleString("en-SG", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const amount = (value: number) => money(view?.currency ?? "", value);
   const kwh = (value: number) => value.toLocaleString("en-SG", { maximumFractionDigits: 2 });
+  const day = (date: string) => dateWithDayYear(date, locale);
   const download = async (target: { invoiceId: string } | { month: string; drafts?: boolean }) => {
     const file = await run(() => configApi.downloadEnergyBillingPdf(projectId, target));
     if (!file) return;
@@ -404,13 +457,56 @@ function InvoicesSection({ projectId, data, picker, busy, run, t }: { projectId:
   };
   const withInvoices = (invoices: EnergyBillingInvoiceDto[]) => setView(current => current ? { ...current, invoices } : current);
   const prepare = async () => { const next = await run(() => configApi.prepareEnergyBillingMonth(projectId, month), t("prepared")); if (next) setView(next); };
-  const issue = async () => { const next = await run(() => configApi.issueEnergyBillingInvoices(projectId, month), t("issued")); if (next) withInvoices(next.invoices); setConfirm(null); };
+  const issue = async () => {
+    const next = await run(() => configApi.issueEnergyBillingInvoices(projectId, month), result => [t("issued"), result.email ? emailNotice(result.email, t) : ""].filter(Boolean).join(" "));
+    if (next) withInvoices(next.invoices);
+    setConfirm(null);
+  };
   const voidInvoice = async (invoice: EnergyBillingInvoiceDto) => { const next = await run(() => configApi.voidEnergyBillingInvoice(projectId, invoice.id), t("voided")); if (next) withInvoices(next.invoices); setConfirm(null); };
+  const email = async (target: { invoiceId: string } | { month: string }) => {
+    const next = await run(() => configApi.emailEnergyBillingInvoices(projectId, target), result => emailNotice(result.email, t));
+    if (next) withInvoices(next.invoices);
+    setConfirm(null);
+  };
+  const recordPayment = async (invoice: EnergyBillingInvoiceDto, draft: PaymentDraft) => {
+    const next = await run(() => configApi.recordEnergyBillingPayment(projectId, invoice.id, paymentInput(draft)), t("paymentRecorded"));
+    if (next) withInvoices(next.invoices);
+    return Boolean(next);
+  };
+  const removePayment = async (invoice: EnergyBillingInvoiceDto, payment: EnergyBillingPaymentDto) => {
+    const next = await run(() => configApi.deleteEnergyBillingPayment(projectId, invoice.id, payment.id), t("paymentRemoved"));
+    if (next) withInvoices(next.invoices);
+    setConfirm(null);
+  };
 
   const drafts = view?.invoices.filter(invoice => invoice.status === "draft") ?? [];
   const issued = view?.invoices.filter(invoice => invoice.status === "issued") ?? [];
   const current = (tenantId: string) => view?.invoices.find(invoice => invoice.tenantId === tenantId && invoice.status !== "void");
   const issues = view?.calculation.readingIssues ?? [];
+  const totals = monthPaymentTotals(issued);
+  const canEmail = data.emailMode !== "off";
+  const tenantName = (invoice: EnergyBillingInvoiceDto) => invoice.details.tenant?.name ?? view?.calculation.bills.find(bill => bill.tenantId === invoice.tenantId)?.tenantName ?? "";
+  const payingInvoice = paying ? issued.find(invoice => invoice.id === paying) : undefined;
+  const emailState = (invoice: EnergyBillingInvoiceDto) => {
+    if (!invoice.email) return null;
+    const date = day(localDay(invoice.email.sentAt));
+    if (invoice.email.status === "failed") return <small className={styles.bad}>{t("emailFailedOn", { date })}</small>;
+    return <small className={styles.hint}>{invoice.email.mode === "test" ? t("emailSavedOn", { date }) : t("emailedOn", { date })}</small>;
+  };
+  const paymentState = (invoice: EnergyBillingInvoiceDto | undefined) => {
+    const payment = invoice?.status === "issued" ? invoice.payment : undefined;
+    if (!payment) return null;
+    const label = payment.status === "paid" ? t("payPaid") : payment.status === "part_paid" ? t("payPartPaid", { amount: amount(payment.outstanding) }) : t("payUnpaid");
+    return <span className={styles.payState}>
+      <span className={payment.status === "paid" ? styles.paid : payment.status === "part_paid" ? styles.partPaid : styles.unpaid}>{label}</span>
+      {payment.overdue && <small className={styles.overdue}>{t("payOverdue")}</small>}
+    </span>;
+  };
+  const emailAllBody = () => {
+    const again = issued.filter(invoice => (invoice.email?.sentCount ?? 0) > 0).length;
+    const missing = issued.filter(invoice => !invoiceEmailAddress(invoice, data.tenants)).map(tenantName);
+    return [t("emailAllBody"), again ? t("emailAllAgain", { count: again }) : "", missing.length ? t("emailAllNoAddress", { names: missing.join(", ") }) : ""].filter(Boolean).join(" ");
+  };
   return <div className={styles.block}>
     <div className={styles.blockHeader}>
       <div><h4>{t("invoicesTitle")}</h4></div>
@@ -430,27 +526,43 @@ function InvoicesSection({ projectId, data, picker, busy, run, t }: { projectId:
         ].filter(Boolean).join(" · ")}</li>)}
       </ul></div>}
       {view.calculation.unbilled.length > 0 && <p className={styles.quiet}><strong>{t("unbilledTitle")}: </strong>{t("unbilledBody", { items: view.calculation.unbilled.map(item => `${item.name} ${kwh(item.kwh)} kWh`).join(", ") })}</p>}
+      {issued.length > 0 && <p className={styles.summary}>
+        {t("monthSummary", { issued: amount(totals.issued), paid: amount(totals.paid), outstanding: amount(totals.outstanding) })}
+        {totals.overdue > 0 && <small className={styles.overdue}>{t("monthOverdue", { amount: amount(totals.overdue) })}</small>}
+      </p>}
       {view.calculation.bills.length === 0 ? <p className={styles.empty}>{t("noBills")}</p> : <div className={styles.tableWrap}><table className={styles.table}>
-        <thead><tr><th>{t("colTenant")}</th><th>{t("colDays")}</th><th>{t("colKwh")}</th><th>{t("colAmount")}</th><th>{t("colInvoice")}</th><th><span className="sr-only">{t("colInvoice")}</span></th></tr></thead>
+        <thead><tr><th>{t("colTenant")}</th><th>{t("colDays")}</th><th>{t("colKwh")}</th><th>{t("colAmount")}</th><th>{t("colInvoice")}</th><th>{t("colPayment")}</th><th><span className="sr-only">{t("colInvoice")}</span></th></tr></thead>
         <tbody>{view.calculation.bills.map(bill => {
           const invoice = current(bill.tenantId);
           const shown = invoice?.status === "issued" && invoice.details.bill ? invoice.details.bill : bill;
+          const address = invoice ? invoiceEmailAddress(invoice, data.tenants) : undefined;
+          const isIssued = invoice?.status === "issued";
           return <tr key={bill.tenantId}>
             <td><strong>{bill.tenantName}</strong>{bill.finalBill && <small className={styles.tag}>{t("final")}</small>}</td>
             <td>{shown.days}</td>
             <td>{kwh(shown.chargeableKwh.peak + shown.chargeableKwh.offPeak)}</td>
-            <td>{money(invoice?.status === "issued" ? invoice.amount : bill.amount)}</td>
-            <td>{invoice ? (invoice.status === "issued" ? t("statusIssued", { number: invoice.number ?? "" }) : t("statusDraft")) : <span className={styles.quiet}>{t("notPrepared")}</span>}</td>
+            <td>{amount(isIssued ? invoice.amount : bill.amount)}</td>
+            <td><span className={styles.cellStack}>{invoice ? (isIssued ? t("statusIssued", { number: invoice.number ?? "" }) : t("statusDraft")) : <span className={styles.quiet}>{t("notPrepared")}</span>}
+              {invoice && isIssued && emailState(invoice)}</span></td>
+            <td>{paymentState(invoice)}</td>
             <td>{invoice && <div className={styles.rowActions}>
               <button type="button" className={styles.ghost} disabled={busy} aria-label={t("downloadNamed", { name: bill.tenantName })} onClick={() => void download({ invoiceId: invoice.id })}>{t("downloadOne")}</button>
+              {isIssued && canEmail && address && <button type="button" className={styles.ghost} disabled={busy} aria-label={t("emailNamed", { name: bill.tenantName })}
+                onClick={() => setConfirm({ kind: "emailOne", invoice, name: bill.tenantName, email: address })}>{t("emailOne")}</button>}
+              {isIssued && <button type="button" className={styles.ghost} disabled={busy} aria-pressed={paying === invoice.id} aria-label={t("recordPaymentNamed", { name: bill.tenantName })}
+                onClick={() => setPaying(paying === invoice.id ? null : invoice.id)}>{invoice.payment?.status === "paid" ? t("viewPayments") : t("recordPayment")}</button>}
               <button type="button" className={styles.ghost} disabled={busy} aria-label={t("voidNamed", { name: bill.tenantName })} onClick={() => setConfirm({ kind: "void", invoice, name: bill.tenantName })}>{t("void")}</button>
             </div>}</td>
           </tr>;
         })}</tbody>
       </table></div>}
+      {payingInvoice && <PaymentsPanel key={`${payingInvoice.id}:${payingInvoice.payment?.payments.length ?? 0}`} invoice={payingInvoice} name={tenantName(payingInvoice)} today={data.today} busy={busy} t={t}
+        onClose={() => setPaying(null)} onRecord={draft => recordPayment(payingInvoice, draft)} onRemove={payment => setConfirm({ kind: "removePayment", invoice: payingInvoice, payment })} />}
+      {issued.length > 0 && data.emailMode !== "smtp" && <p className={styles.note}>{data.emailMode === "test" ? t("emailTestMode") : t("emailOff")}</p>}
       <div className={styles.actions}>
         {drafts.length > 0 && <button type="button" className={styles.secondary} disabled={busy} onClick={() => void download({ month, drafts: true })}>{t("downloadDrafts")}</button>}
         {issued.length > 0 && <button type="button" className={styles.secondary} disabled={busy} onClick={() => void download({ month })}>{t("downloadAll")}</button>}
+        {issued.length > 0 && canEmail && <button type="button" className={styles.secondary} disabled={busy} onClick={() => setConfirm({ kind: "emailAll" })}>{t("emailAll")}</button>}
         {view.calculation.bills.length > 0 && <button type="button" className={styles.secondary} disabled={busy} onClick={() => void prepare()}>{view.invoices.length ? t("prepareAgain") : t("prepare")}</button>}
         {drafts.length > 0 && <button type="button" className={styles.primary} disabled={busy} onClick={() => setConfirm({ kind: "issue" })}>{drafts.length === 1 ? t("issueOne") : t("issueAll", { count: drafts.length })}</button>}
       </div>
@@ -461,5 +573,90 @@ function InvoicesSection({ projectId, data, picker, busy, run, t }: { projectId:
       title={confirm.invoice.status === "issued" ? t("voidTitle", { number: confirm.invoice.number ?? "" }) : t("discardTitle")}
       body={confirm.invoice.status === "issued" ? t("voidBody") : t("discardBody")}
       confirmLabel={t("void")} cancelLabel={t("cancel")} destructive busy={busy} onCancel={() => setConfirm(null)} onConfirm={() => void voidInvoice(confirm.invoice)} />}
+    {confirm?.kind === "emailOne" && <ConfirmDialog title={t("emailOneTitle", { number: confirm.invoice.number ?? "", email: confirm.email })}
+      body={[t("emailOneBody", { name: confirm.name }), confirm.invoice.email?.sentCount ? t("emailOneAgain", { date: day(localDay(confirm.invoice.email.sentAt)) }) : ""].filter(Boolean).join(" ")}
+      confirmLabel={t("emailOne")} cancelLabel={t("cancel")} busy={busy} onCancel={() => setConfirm(null)} onConfirm={() => void email({ invoiceId: confirm.invoice.id })} />}
+    {confirm?.kind === "emailAll" && <ConfirmDialog title={t("emailAllTitle", { count: issued.length })} body={emailAllBody()}
+      confirmLabel={t("emailAll")} cancelLabel={t("cancel")} busy={busy} onCancel={() => setConfirm(null)} onConfirm={() => void email({ month })} />}
+    {confirm?.kind === "removePayment" && <ConfirmDialog title={t("removePaymentTitle")} body={t("removePaymentBody")}
+      confirmLabel={t("remove")} cancelLabel={t("cancel")} destructive busy={busy} onCancel={() => setConfirm(null)} onConfirm={() => void removePayment(confirm.invoice, confirm.payment)} />}
+  </div>;
+}
+
+/** The payments recorded on one issued invoice, each removable, and a small form to record another while something is owed. */
+function PaymentsPanel({ invoice, name, today, busy, onClose, onRecord, onRemove, t }: {
+  invoice: EnergyBillingInvoiceDto; name: string; today: string; busy: boolean; t: T;
+  onClose: () => void; onRecord: (draft: PaymentDraft) => Promise<boolean>; onRemove: (payment: EnergyBillingPaymentDto) => void;
+}) {
+  const { locale } = useEnergyIqLocale();
+  const payment = invoice.payment;
+  const outstanding = payment?.outstanding ?? invoice.amount;
+  const [draft, setDraft] = useState(() => paymentDraft(outstanding, today));
+  const [tried, setTried] = useState(false);
+  const problems = paymentProblems(draft, outstanding, today);
+  const shown = tried ? problems : [];
+  const set = (patch: Partial<PaymentDraft>) => setDraft(current => ({ ...current, ...patch }));
+  const amount = (value: number) => money(invoice.currency, value);
+  const submit = async (event: FormEvent) => { event.preventDefault(); setTried(true); if (!problems.length) await onRecord(draft); };
+  return <section className={styles.payments} aria-label={t("paymentsTitle", { number: invoice.number ?? "", name })}>
+    <div className={styles.cardHeader}>
+      <div><h5>{t("paymentsTitle", { number: invoice.number ?? "", name })}</h5>
+        <p>{outstanding > 0 ? t("paymentsOwed", { amount: amount(outstanding), total: amount(invoice.amount) }) : t("paymentsPaidInFull")}</p></div>
+      <button type="button" className={styles.ghost} onClick={onClose}>{t("close")}</button>
+    </div>
+    {payment && payment.payments.length > 0 ? <ul className={styles.paymentList}>
+      {payment.payments.map(item => {
+        const date = dateWithDayYear(item.paidOn, locale);
+        return <li key={item.id}>
+          <span><strong>{t("paymentLine", { amount: amount(item.amount), date })}</strong>{[item.method, item.note].filter(Boolean).map((line, index) => <small key={index} className={styles.hint}>{line}</small>)}</span>
+          <button type="button" className={styles.ghost} disabled={busy} aria-label={t("removePaymentNamed", { amount: amount(item.amount), date })} onClick={() => onRemove(item)}>{t("remove")}</button>
+        </li>;
+      })}
+    </ul> : <p className={styles.quiet}>{t("noPayments")}</p>}
+    {outstanding > 0 && <form className={styles.form} onSubmit={event => void submit(event)} aria-label={t("recordPayment")} noValidate>
+      <div className={styles.grid}>
+        <Field label={t("payAmount")} problem={shown.includes("amount") ? t("problemPayAmount") : shown.includes("tooMuch") ? t("problemPayTooMuch", { amount: amount(outstanding) }) : null}>
+          <input inputMode="decimal" value={draft.amount} onChange={event => set({ amount: event.target.value })} aria-invalid={shown.includes("amount") || shown.includes("tooMuch")} />
+        </Field>
+        <Field label={t("payDate")} problem={shown.includes("date") ? t("problemPayDate") : null}>
+          <input type="date" max={today} value={draft.paidOn} onChange={event => set({ paidOn: event.target.value })} aria-invalid={shown.includes("date")} />
+        </Field>
+        <Field label={t("payMethod")}>
+          <input maxLength={120} value={draft.method} placeholder={t("payMethodPlaceholder")} onChange={event => set({ method: event.target.value })} />
+        </Field>
+      </div>
+      <Field label={t("payNote")}><input maxLength={500} value={draft.note} onChange={event => set({ note: event.target.value })} /></Field>
+      <div className={styles.actions}><button type="submit" className={styles.primary} disabled={busy}>{t("savePayment")}</button></div>
+    </form>}
+  </section>;
+}
+
+/** Billing → Outstanding: everything still owed on issued invoices, in total and by tenant, fresh each time it opens. */
+function OutstandingSection({ projectId, data, onChange, t }: { projectId: string; data: EnergyBillingOverviewDto; onChange: (next: EnergyBillingOverviewDto) => void; t: T }) {
+  const { locale } = useEnergyIqLocale();
+  useEffect(() => {
+    let live = true;
+    configApi.getEnergyBilling(projectId).then(next => { if (live) onChange(next); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [projectId, onChange]);
+  const { totals, tenants } = data.outstanding;
+  return <div className={styles.block}>
+    <div className={styles.blockHeader}><div><h4>{t("outstandingTitle")}</h4><p>{t("outstandingIntro")}</p></div></div>
+    {totals.length === 0 ? <p className={styles.empty}>{t("outstandingNone")}</p> : <>
+      {totals.map(total => <p key={total.currency} className={styles.summary}>
+        <strong>{total.invoices === 1 ? t("outstandingTotalOne", { amount: money(total.currency, total.outstanding) }) : t("outstandingTotal", { amount: money(total.currency, total.outstanding), count: total.invoices })}</strong>
+        {total.overdue > 0 && <small className={styles.overdue}>{t("outstandingOverdue", { amount: money(total.currency, total.overdue) })}</small>}
+      </p>)}
+      <div className={styles.tableWrap}><table className={styles.table}>
+        <thead><tr><th>{t("colTenant")}</th><th>{t("colInvoices")}</th><th>{t("colOwed")}</th><th>{t("colOverdue")}</th><th>{t("colOldestDue")}</th></tr></thead>
+        <tbody>{tenants.map(tenant => <tr key={`${tenant.tenantId}:${tenant.currency}`}>
+          <td><span className={styles.cellStack}><strong>{tenant.name}</strong>{tenant.roomName && <small className={styles.hint}>{tenant.roomName}</small>}</span></td>
+          <td>{tenant.invoices}</td>
+          <td>{money(tenant.currency, tenant.outstanding)}</td>
+          <td>{tenant.overdue > 0 ? <span className={styles.overdueText}>{money(tenant.currency, tenant.overdue)}</span> : "–"}</td>
+          <td>{tenant.oldestDueDate ? dateWithDayYear(tenant.oldestDueDate, locale) : ""}</td>
+        </tr>)}</tbody>
+      </table></div>
+    </>}
   </div>;
 }

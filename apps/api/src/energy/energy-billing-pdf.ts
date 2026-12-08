@@ -141,6 +141,10 @@ const drawInvoice = (doc: PDFKit.PDFDocument, invoice: EnergyIqBillingInvoice, l
   const notes: string[] = [];
   if (bill.commonAreas.length > 0) notes.push("Shared areas are split each day between the tenants living there that day.");
   if (bill.rate.kind === "time_of_day" && details.peakWindows.length > 0) notes.push(`Peak hours: ${peakHoursText(details.peakWindows)}.`);
+  if (bill.rate.kind === "time_of_day" && details.holidaysOffPeak) {
+    const holidays = details.offPeakHolidays ?? [];
+    notes.push(`Public holidays are off-peak all day${holidays.length ? ` (on this bill: ${holidays.map(shortDate).join(", ")})` : ""}.`);
+  }
   const estimated = new Set(details.readingIssues.flatMap((issue) => issue.estimatedDays));
   const missing = new Set(details.readingIssues.flatMap((issue) => issue.missingDays));
   if (estimated.size > 0) notes.push(`Use on ${estimated.size} ${estimated.size === 1 ? "day" : "days"} is estimated: the meter was offline and its total was spread over the time it missed.`);

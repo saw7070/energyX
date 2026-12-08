@@ -1,7 +1,9 @@
 import type {
   EnergyBillingCommonAreaDto,
   EnergyBillingCommonAreaInputDto,
+  EnergyBillingInvoiceDto,
   EnergyBillingOverviewDto,
+  EnergyBillingPaymentInputDto,
   EnergyBillingRoomDto,
   EnergyBillingRoomInputDto,
   EnergyBillingSettingsInputDto,
@@ -26,6 +28,7 @@ export type SettingsDraft = {
   paymentNote: string;
   monthlyDrafts: boolean;
   autoIssue: boolean;
+  emailOnIssue: boolean;
 };
 export type SettingsProblem = "issuer" | "price" | "peakPrice" | "currency";
 
@@ -43,6 +46,7 @@ export const settingsDraft = (overview: EnergyBillingOverviewDto): SettingsDraft
     paymentNote: settings?.paymentNote ?? "",
     monthlyDrafts: settings?.monthlyDrafts ?? false,
     autoIssue: settings?.autoIssue ?? false,
+    emailOnIssue: settings?.emailOnIssue ?? false,
   };
 };
 
@@ -77,6 +81,7 @@ export const settingsInput = (draft: SettingsDraft): EnergyBillingSettingsInputD
     paymentNote: draft.paymentNote.trim(),
     monthlyDrafts: draft.monthlyDrafts,
     autoIssue: draft.monthlyDrafts && draft.autoIssue,
+    emailOnIssue: draft.emailOnIssue,
   };
 };
 
@@ -155,6 +160,43 @@ export const tenantInput = (draft: TenantDraft): EnergyBillingTenantInputDto => 
     peakPricePerKwh: peak === "bad" ? null : peak,
     note: draft.note.trim(),
   };
+};
+
+export type PaymentDraft = { amount: string; paidOn: string; method: string; note: string };
+export type PaymentProblem = "amount" | "tooMuch" | "date";
+const cents = (value: number): number => Math.round(value * 100);
+/** A new payment starts as the amount still owed, received today. */
+export const paymentDraft = (outstanding: number, today: string): PaymentDraft => ({ amount: outstanding > 0 ? outstanding.toFixed(2) : "", paidOn: today, method: "", note: "" });
+export const paymentProblems = (draft: PaymentDraft, outstanding: number, today: string): PaymentProblem[] => {
+  const amount = Number(draft.amount.trim());
+  const amountOk = draft.amount.trim() !== "" && Number.isFinite(amount) && amount > 0 && Math.abs(cents(amount) - amount * 100) < 1e-6;
+  const dateOk = /^\d{4}-\d{2}-\d{2}$/u.test(draft.paidOn) && !Number.isNaN(Date.parse(`${draft.paidOn}T00:00:00Z`)) && draft.paidOn <= today;
+  return [
+    ...(!amountOk ? ["amount" as const] : []),
+    ...(amountOk && cents(amount) > cents(outstanding) ? ["tooMuch" as const] : []),
+    ...(!dateOk ? ["date" as const] : []),
+  ];
+};
+export const paymentInput = (draft: PaymentDraft): EnergyBillingPaymentInputDto =>
+  ({ amount: Number(draft.amount.trim()), paidOn: draft.paidOn, method: draft.method.trim(), note: draft.note.trim() });
+
+/** Amount issued, paid, still owed and overdue for a month's issued invoices, worked in cents. */
+export const monthPaymentTotals = (invoices: readonly EnergyBillingInvoiceDto[]): { issued: number; paid: number; outstanding: number; overdue: number } => {
+  const total = { issued: 0, paid: 0, outstanding: 0, overdue: 0 };
+  for (const invoice of invoices) {
+    if (invoice.status !== "issued" || !invoice.payment) continue;
+    total.issued += cents(invoice.amount);
+    total.paid += cents(invoice.payment.paid);
+    total.outstanding += cents(invoice.payment.outstanding);
+    if (invoice.payment.overdue) total.overdue += cents(invoice.payment.outstanding);
+  }
+  return { issued: total.issued / 100, paid: total.paid / 100, outstanding: total.outstanding / 100, overdue: total.overdue / 100 };
+};
+
+/** Where an invoice would be emailed: the tenant's current address, or the one it was prepared with if they were removed. */
+export const invoiceEmailAddress = (invoice: EnergyBillingInvoiceDto, tenants: EnergyBillingOverviewDto["tenants"]): string | undefined => {
+  const tenant = tenants.find((candidate) => candidate.id === invoice.tenantId);
+  return tenant ? tenant.email || undefined : invoice.details.tenant?.email || undefined;
 };
 
 /** The last 12 months and any month with invoices, newest first; the default is last month. */
