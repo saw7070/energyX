@@ -1,5 +1,6 @@
 /* Where a new site is, and the settings it starts with (Create project). */
 .countries { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.buildings { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,10.5rem),1fr)); gap:8px; }
 .country { display:flex; flex-direction:column; align-items:flex-start; gap:4px; padding:14px 16px; border:1px solid #dce2da; border-radius:14px; background:#fff; color:#202822; text-align:left; cursor:pointer; transition:border-color .15s, box-shadow .15s; }
 .country:hover { border-color:#9fb3a5; }
 .country[aria-pressed="true"] { border-color:#263d30; box-shadow:0 0 0 2px #263d3022; background:#f5f8f4; }

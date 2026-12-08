@@ -31,6 +31,7 @@ import { REPORT_SKILL_CREATOR_METHOD } from "./report-skill-creator.js";
 import { defaultReportSkills, requiredReportSkills, resolveReportSkillSelection } from "./report-skill-catalog.js";
 import { createProjectConfigurationTools, type ProjectLifecycle } from "./project-configuration-tools.js";
 import { createActionTools, ACTION_CHAT_INSTRUCTIONS } from "./action-tools.js";
+import { createOrganisationTools, ORGANISATION_CHAT_INSTRUCTIONS } from "./organisation-tools.js";
 import { ActionEstimates } from "./action-estimates.js";
 import { canUseActions } from "./action-access.js";
 import { dueReportPeriods } from "./report-calendar.js";
@@ -391,7 +392,9 @@ export class ReportService {
       const interactive = run.kind === "chat" && !run.actionExtraction && !run.actionFeedback && !run.actionEstimate && !run.actionProgress;
       const projectTools = interactive && canManage ? createProjectConfigurationTools({ canPublish: access.capabilities.publishConfiguration, metadata: this.options.metadata, files: this.options.files, fileRefIds: run.settings.fileRefIds, ...(this.options.projectLifecycle ? { lifecycle: this.options.projectLifecycle(run) } : {}), run }) : undefined;
       const actionTools = interactive && canUseActions(this.options.metadata, { workspaceId: run.workspaceId, projectId: run.projectId, userId: run.actorUserId }) ? createActionTools({ metadata: this.options.metadata, run }) : undefined;
-      const toolGroups = [projectTools, actionTools].filter(group => group !== undefined);
+      // Comparing with the organisation's other sites: anyone chatting with the advisor, limited to the sites they may read.
+      const organisationTools = interactive ? createOrganisationTools({ metadata: this.options.metadata, run }) : undefined;
+      const toolGroups = [projectTools, actionTools, organisationTools].filter(group => group !== undefined);
       const runTools = toolGroups.length ? { tools: toolGroups.flatMap(group => group.tools), executeTool: async (name: string, args: unknown) => {
         const group = toolGroups.find(group => group.tools.some(tool => tool.name === name));
         return group ? group.executeTool(name, args) : { ok: false, code: "TOOL_UNKNOWN" };
@@ -400,7 +403,7 @@ export class ReportService {
       const aiRequest = { metadataStore: this.options.metadata, workspaceId: run.workspaceId, projectId: run.projectId, userId: run.actorUserId, feature: reportAiFeature(run) };
       assertAiAllowed(aiRequest);
       const aiTicket = recordAiRequest(aiRequest);
-      const result = await this.options.harness({ directory, runId: run.id, workspaceId: run.workspaceId, onUsage: usage => finishAiRequest(this.options.metadata, aiTicket, usage), prompt: (canManage ? "" : "You are serving a project member. Configuration tools are unavailable; answer questions and create reports without changing shared project settings.\n") + (actionTools ? ACTION_CHAT_INSTRUCTIONS : "") + reportPrompt(run), signal: controller.signal, ...runTools,
+      const result = await this.options.harness({ directory, runId: run.id, workspaceId: run.workspaceId, onUsage: usage => finishAiRequest(this.options.metadata, aiTicket, usage), prompt: (canManage ? "" : "You are serving a project member. Configuration tools are unavailable; answer questions and create reports without changing shared project settings.\n") + (actionTools ? ACTION_CHAT_INSTRUCTIONS : "") + (organisationTools ? ORGANISATION_CHAT_INSTRUCTIONS : "") + reportPrompt(run), signal: controller.signal, ...runTools,
         ...(previous && !run.actionExtraction && !run.actionFeedback ? { previousStateDirectory: join(this.runDirectory(previous.id), "state") } : {}),
         onEvent: event => this.store.event(run.id, event),
       });

@@ -7,6 +7,7 @@ import { EnergyIcon } from "./icons";
 import { useMessages } from "./energyiq-locale";
 import { translatorFor } from "./energyiq-messages";
 import { newSiteMessages } from "./new-site-messages";
+import { applyBuildingTemplate, BUILDING_TEMPLATES, BUILDING_TYPES, type BuildingType } from "./building-templates";
 import { calendarEntryForSave, chooseState, defaultSiteSettings, settingsProblem, tariffEntryForSave, type SettingsProblem, type SiteSettings } from "./new-site-settings";
 import { NewSiteSettingsPanel } from "./new-site-settings-panel";
 import { projectSetupMessages } from "./report-project-setup-messages";
@@ -31,9 +32,9 @@ const FREQUENCIES: NewSiteReportFrequency[] = ["monthly", "weekly", "weekly-mont
  * reports start once someone saves a method. Null when the choice is what every site has anyway (no schedule, the
  * full report), so nothing needs saving.
  */
-export function newSiteReportSettings(layout: ReportLayout, frequency: NewSiteReportFrequency) {
-  if (frequency === "off" && layout === "full") return null;
-  return { contextNotes: "", fileRefIds: [], useProjectData: true, skill: "", revision: 0, frequency, localHour: 3, scheduledPrompt: "", siteReportStyle: layout };
+export function newSiteReportSettings(layout: ReportLayout, frequency: NewSiteReportFrequency, contextNotes = "") {
+  if (frequency === "off" && layout === "full" && !contextNotes) return null;
+  return { contextNotes, fileRefIds: [], useProjectData: true, skill: "", revision: 0, frequency, localHour: 3, scheduledPrompt: "", siteReportStyle: layout };
 }
 
 /**
@@ -53,6 +54,8 @@ export function CreateProjectDialog({ workspaceId, workspaceName, onCreated, onC
   const [step, setStep] = useState<"place" | "settings" | "reports">("place");
   const [name, setName] = useState("");
   const [settings, setSettings] = useState<SiteSettings | null>(null);
+  // The kind of building: null for "something else", which starts from the country's defaults only.
+  const [building, setBuilding] = useState<BuildingType | null>(null);
   const [problem, setProblem] = useState<SettingsProblem | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -78,9 +81,20 @@ export function CreateProjectDialog({ workspaceId, workspaceName, onCreated, onC
     ? `${site("country.MY")} (${MALAYSIA_STATES.find(([code]) => code === settings.state)?.[1] ?? settings.state})`
     : site(`country.${settings.country}`)) : "";
 
+  const startingSettings = (nextCountry: CountryCode, state: string, kind: BuildingType | null) => {
+    const base = defaultSiteSettings(nextCountry, state);
+    return kind ? applyBuildingTemplate(base, kind) : base;
+  };
   const pickCountry = (next: CountryCode) => {
     if (next === country) return;
-    setSettings(defaultSiteSettings(next));
+    setSettings(startingSettings(next, "", building));
+    setProblem(null);
+  };
+  const pickBuilding = (next: BuildingType | null) => {
+    if (next === building) return;
+    setBuilding(next);
+    if (settings) setSettings(startingSettings(settings.country, settings.state, next));
+    setLayout(next ? BUILDING_TEMPLATES[next].layout : "review");
     setProblem(null);
   };
 
@@ -141,7 +155,7 @@ export function CreateProjectDialog({ workspaceId, workspaceName, onCreated, onC
         }
       }
       if (!saved.current.reports) {
-        const reports = newSiteReportSettings(layout, frequency);
+        const reports = newSiteReportSettings(layout, frequency, building ? BUILDING_TEMPLATES[building].notes : "");
         try {
           if (reports) await configApi.reportAgentRequest(projectId, "settings", { method: "PUT", body: JSON.stringify(reports), ...(workspaceId ? { headers: { "X-Workspace-Id": workspaceId } } : {}) });
           saved.current.reports = true;
@@ -186,11 +200,22 @@ export function CreateProjectDialog({ workspaceId, workspaceName, onCreated, onC
         {settings?.country === "MY" && <div>
           <span className={siteStyles.fieldLabel}>{site("state")}</span>
           <EnergySelect ariaLabel={site("state")} placeholder={site("statePlaceholder")} disabled={busy || created} value={settings.state} className="w-full"
-            options={MALAYSIA_STATES.map(([code, label]) => ({ value: code, label }))} onValueChange={state => setSettings(chooseState(settings, state))} />
+            options={MALAYSIA_STATES.map(([code, label]) => ({ value: code, label }))} onValueChange={state => setSettings(building && settings.hours?.meaning !== "lights_on" ? applyBuildingTemplate(chooseState(settings, state), building) : chooseState(settings, state))} />
           <p className={siteStyles.hint}>{site("stateHint")}</p>
         </div>}
+        <fieldset disabled={busy || created}>
+          <legend className={siteStyles.fieldLabel}>{site("buildingTitle")}</legend>
+          <div className={siteStyles.buildings}>
+            {[...BUILDING_TYPES, null].map(kind => <button key={kind ?? "other"} type="button" className={siteStyles.country} aria-pressed={building === kind} onClick={() => pickBuilding(kind)}>
+              <span className={siteStyles.countryTop}><span className={siteStyles.countryCheck} aria-hidden="true" /></span>
+              <strong>{site(`building.${kind ?? "other"}`)}</strong><small>{site(`building.${kind ?? "other"}.hint`)}</small>
+            </button>)}
+          </div>
+          <p className={siteStyles.hint}>{site("buildingHint")}</p>
+        </fieldset>
       </> : step === "settings" ? settings && <>
         <p className={siteStyles.intro}><strong>{name.trim()}</strong> · {site("settingsIntro", { place })}</p>
+        {building && <p className={siteStyles.hint}>{site("buildingNote", { type: site(`building.${building}`) })}{building === "home" && settings.country === "MY" ? ` ${site("buildingHomePrice")}` : ""}</p>}
         <NewSiteSettingsPanel settings={settings} disabled={busy || created} onChange={next => { setSettings(next); setProblem(null); }} />
         {problem && <p role="alert" className={siteStyles.problem}>{site(`problem.${problem}`)}</p>}
       </> : <>

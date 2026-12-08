@@ -11,6 +11,7 @@ type Months = EnergyTeamReadingRetentionDto["months"];
 const CHOICES: Array<{ value: Months; label: string }> = [
   { value: null, label: "For good" },
   { value: 12, label: "12 months" },
+  { value: 6, label: "6 months" },
   { value: 3, label: "3 months" },
 ];
 
@@ -89,7 +90,7 @@ export function OrganisationRetentionCard({ workspaceId }: { workspaceId: string
           className={styles.select}
           disabled={busy}
           value={String(pending !== undefined ? pending : retention.months)}
-          onChange={(event) => choose(event.target.value === "null" ? null : (Number(event.target.value) as 3 | 12))}
+          onChange={(event) => choose(event.target.value === "null" ? null : (Number(event.target.value) as 3 | 6 | 12))}
         >
           {CHOICES.map((choice) => <option key={String(choice.value)} value={String(choice.value)}>{choice.label}</option>)}
         </select>
