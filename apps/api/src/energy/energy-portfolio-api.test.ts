@@ -1,5 +1,5 @@
 import { LocalDataGateway } from "@datafoundry/data-gateway";
-import { createMetadataStore } from "@datafoundry/metadata";
+import { createMetadataStore, EnergyIqTelegramStore } from "@datafoundry/metadata";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
@@ -152,14 +152,25 @@ describe("portfolio, budgets, overnight checks and scheduled reports", () => {
     expect(checks.overnight).toMatchObject({ night: "2026-10-09", nightKw: 8, usualKw: 4, abovePct: 100, extraKwh: 24 });
 
     const outbox = join(root, "outbox");
+    // The site's Telegram alerts chat, with a Telegram that only records what it was asked to send.
+    new EnergyIqTelegramStore(metadata.db).setChats(PROJECT, { alertsChatId: "-1005555555555" }, "dev-user");
+    const telegrams: Array<{ chatId: string; text: string }> = [];
     const monitor = createEnergyTargetsMonitor({
       metadataStore: metadata,
       env: { AUTH_EMAIL_DELIVERY: "test", ENERGYIQ_MAIL_OUTBOX_DIR: outbox },
+      telegram: { enabled: true, send: async (chatId, text) => { telegrams.push({ chatId, text }); } },
       fallbackReaderUserId: "dev-user",
       now: () => now,
     });
     await monitor.runOnce();
     await monitor.runOnce();
+    // One Telegram message per alert too, each opening with its email's subject.
+    expect(telegrams.map((message) => message.chatId)).toEqual(["-1005555555555", "-1005555555555", "-1005555555555"]);
+    expect(telegrams.map((message) => message.text.split("\n")[0]).sort()).toEqual([
+      "Ngee Ann Polytechnic: heading over budget for October 2026",
+      "Ngee Ann Polytechnic: highest demand in 30 days on Fri, 9 Oct",
+      "Ngee Ann Polytechnic: unusual overnight use on Fri, 9 Oct",
+    ].sort());
     const alerts = readSiteAlerts({ metadataStore: metadata, projectId: PROJECT, userId: "facilities", includeReports: true, includeSync: false, now: now.getTime() });
     // The unusual night was also the highest half-hour in 30 days, so the peak demand check reports it too.
     expect(alerts.targets.map((alert) => alert.key).sort()).toEqual(["budget:2026-10:at-risk", "overnight:2026-10-09", "peak:2026-10-09:high"]);

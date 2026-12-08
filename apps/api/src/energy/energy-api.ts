@@ -422,6 +422,11 @@ export const handleEnergyApiRequest = async (
       const response = await handleMeterAlertsApi(request, segments, context, user, { readJsonBody });
       if (response) return response;
     }
+    if (segments[0] === "projects" && segments[2] === "telegram-alerts") {
+      const { handleTelegramAlertsApi } = await import("./energy-telegram-api.js");
+      const response = await handleTelegramAlertsApi(request, segments, context, user, { readJsonBody });
+      if (response) return response;
+    }
     if (segments[0] === "report-actions") {
       const { handleActionApi } = await import("../report-agent/action-api.js");
       return handleActionApi(request, segments.slice(1), context);

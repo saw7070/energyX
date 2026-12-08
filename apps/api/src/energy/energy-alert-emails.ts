@@ -100,23 +100,40 @@ export const collectSiteAlertEmails = (input: {
       text: `The daily update for ${site} failed at ${formatTime(sync.failedAt)}, so the latest day's readings are not in EnergyX yet.\n\n${reason}` + link("/energyiq/project-configuration"),
     });
   }
+  const peak = livePeakAlertEmail({ site, timezone: project.timezone, ...(input.live ? { live: input.live } : {}), ...(input.peak ? { peak: input.peak } : {}), link: link("/energyiq/key-points") });
+  if (peak) emails.push(peak);
+  return emails;
+};
+
+/**
+ * Demand at or above the site's warning level right now, from the 15-minute live check: at most one a day for the
+ * warning and one for going over (the key carries the site's date). Null when demand is below it or unknown.
+ */
+export const livePeakAlertEmail = (input: {
+  site: string;
+  timezone: string;
+  live?: { powerKw?: number; readAt?: string };
+  peak?: EnergyIqPeakDemandCheck;
+  /** Appended as is: "\n\nOpen in EnergyX: …", or empty. */
+  link: string;
+}): AlertEmail | null => {
   const limitKw = input.peak?.enabled ? input.peak.limitKw : undefined;
   const powerKw = input.live?.powerKw;
-  if (limitKw && powerKw !== undefined && input.live?.readAt && powerKw >= limitKw * input.peak!.warnPct / 100) {
-    const over = powerKw >= limitKw;
-    const day = new Intl.DateTimeFormat("en-CA", { timeZone: project.timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(input.live.readAt));
-    const share = Math.round(powerKw / limitKw * 100);
-    emails.push({
-      key: `peak-live:${day}:${over ? "over" : "near"}`,
-      subject: over ? `${site}: demand is over its ${formatKw(limitKw)} limit right now` : `${site}: demand is at ${share}% of its limit right now`,
-      text: [
-        `At ${formatTime(input.live.readAt)}, ${site} was drawing ${formatKw(powerKw)}, ${share}% of its ${formatKw(limitKw)} limit.`,
-        "",
-        "Maximum demand is billed on the month's single highest half-hour. Switching off or delaying a large load now (air-conditioning, pumps, chillers, heaters) keeps it from setting a new peak.",
-      ].join("\n") + link("/energyiq/key-points"),
-    });
-  }
-  return emails;
+  const readAt = input.live?.readAt;
+  if (!limitKw || powerKw === undefined || !readAt || powerKw < limitKw * input.peak!.warnPct / 100) return null;
+  const { site } = input;
+  const over = powerKw >= limitKw;
+  const day = new Intl.DateTimeFormat("en-CA", { timeZone: input.timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(readAt));
+  const share = Math.round(powerKw / limitKw * 100);
+  return {
+    key: `peak-live:${day}:${over ? "over" : "near"}`,
+    subject: over ? `${site}: demand is over its ${formatKw(limitKw)} limit right now` : `${site}: demand is at ${share}% of its limit right now`,
+    text: [
+      `At ${formatTime(readAt)}, ${site} was drawing ${formatKw(powerKw)}, ${share}% of its ${formatKw(limitKw)} limit.`,
+      "",
+      "Maximum demand is billed on the month's single highest half-hour. Switching off or delaying a large load now (air-conditioning, pumps, chillers, heaters) keeps it from setting a new peak.",
+    ].join("\n") + input.link,
+  };
 };
 
 const formatKw = (value: number): string => `${new Intl.NumberFormat("en-SG", { maximumFractionDigits: 1 }).format(value)} kW`;

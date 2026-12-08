@@ -497,6 +497,10 @@ export const configApi = {
   meterAlertSettingsRequest<T>(projectId: string, init?: RequestInit): Promise<T> {
     return requestEnvelope<T>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/meter-alerts/settings`, init);
   },
+  /** A site's Telegram alerts chats ("" for the settings, "test" to send a test message). */
+  telegramAlertsRequest<T>(projectId: string, action = "", init?: RequestInit): Promise<T> {
+    return requestEnvelope<T>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/telegram-alerts${action ? `/${action}` : ""}`, init);
+  },
   markEnergyProjectAlertRead(projectId: string, key: string): Promise<{ read: boolean }> {
     return requestEnvelope(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/alerts/read`, { method: "POST", body: JSON.stringify({ key }) });
   },

@@ -50,6 +50,7 @@ import { MeterAlertStore, type MeterAlertRecord } from "./energy-meter-alert-sto
 import {
   compactLocal,
   drainMeterAlertEmails,
+  meterAlertTelegrams,
   SITE_SUBJECT,
   siteHourCells,
   siteMeters,
@@ -66,6 +67,8 @@ import {
   type MeterAlertChanges,
   type MeterAlertReadings,
 } from "./energy-meter-alerts.js";
+import { createTelegramDelivery, type TelegramDelivery } from "./energy-telegram-delivery.js";
+import { queueTelegramMessages, sendTelegramMessages, telegramChatsSet } from "./energy-telegram-outbox.js";
 
 const log = logger.child({ component: "live-hour-alert" });
 
@@ -417,10 +420,10 @@ type ReadReadings = (metadataStore: MetadataStore, projectId: string, now: Date)
 /**
  * Judges one live site's latest hours and sends whatever that raised. A site the daily check has never looked at is left
  * alone (its first check records its history first), as is one with no daily readings to learn usual use from. The
- * alerts and the emails about them are saved in one transaction, as the daily check saves its own.
+ * alerts and the emails and Telegram messages about them are saved in one transaction, as the daily check saves its own.
  */
 export async function runLiveHourAlerts(input: {
-  metadataStore: MetadataStore; projectId: string; now: Date; env?: Record<string, string | undefined>; send?: Send; publicBaseUrl?: string; read?: ReadReadings;
+  metadataStore: MetadataStore; projectId: string; now: Date; env?: Record<string, string | undefined>; send?: Send; telegram?: TelegramDelivery; publicBaseUrl?: string; read?: ReadReadings;
 }): Promise<LiveHourRun> {
   const env = input.env ?? process.env;
   const none: LiveHourRun = { checked: false, measured: 0, opened: [], resolved: [], emailed: [], emailFailures: 0 };
@@ -433,13 +436,28 @@ export async function runLiveHourAlerts(input: {
   const measured = [...live.values()].reduce((sum, cells) => sum + cells.length, 0);
   if (!measured) return { ...none, checked: true };
   const emailsOn = Boolean(input.send) && env.ENERGYIQ_ALERT_EMAILS_ENABLED?.trim() === "true";
+  const telegram = input.telegram?.enabled ? input.telegram : undefined;
   const project = input.metadataStore.energyIq.getProject(input.projectId);
   let queued = false;
+  let telegramQueued = 0;
   const changes = store.transaction(() => {
     const found = evaluateLiveHourAlerts({ store, projectId: input.projectId, readings, live, patternAlerts: store.getSettings(input.projectId).patternAlerts, now: input.now, siteName: project.name });
     if (emailsOn) {
       for (const email of meterAlertEmails({ changes: found, site: project.name, timezone: readings.timezone, projectId: input.projectId, ...(input.publicBaseUrl ? { publicBaseUrl: input.publicBaseUrl } : {}) })) {
         queued = store.enqueueEmail({ projectId: input.projectId, key: email.key, audience: email.audience, subject: email.subject, text: email.text, now: input.now }) || queued;
+      }
+    }
+    // Never at the cost of the check: a message that cannot be written is logged and left out.
+    if (telegram) {
+      try {
+        if (telegramChatsSet(input.metadataStore.db, input.projectId)) {
+          telegramQueued = queueTelegramMessages({
+            db: input.metadataStore.db, projectId: input.projectId, now: input.now,
+            messages: meterAlertTelegrams({ changes: found, site: project.name, timezone: readings.timezone, projectId: input.projectId, ...(input.publicBaseUrl ? { publicBaseUrl: input.publicBaseUrl } : {}) }),
+          });
+        }
+      } catch (error) {
+        log.warn("telegram-failed", { project_id: input.projectId, code: error instanceof Error ? error.message.slice(0, 160) : "unknown" });
       }
     }
     return found;
@@ -448,6 +466,7 @@ export async function runLiveHourAlerts(input: {
   const sent = emailsOn && queued
     ? await drainMeterAlertEmails({ metadataStore: input.metadataStore, projectId: input.projectId, store, send: input.send!, env, now: input.now })
     : { emailed: [], failures: 0 };
+  if (telegram && telegramQueued) await sendTelegramMessages({ db: input.metadataStore.db, projectId: input.projectId, telegram, now: input.now });
   return { checked: true, measured, ...changes, emailed: sent.emailed, emailFailures: sent.failures };
 }
 
@@ -462,11 +481,12 @@ export type EnergyLiveHourAlerts = {
  * small database reads; it never calls Tuya.
  */
 export const createEnergyLiveHourAlerts = (input: {
-  metadataStore: MetadataStore; env?: NodeJS.ProcessEnv; delivery?: MailDelivery; now?: () => Date; read?: ReadReadings;
+  metadataStore: MetadataStore; env?: NodeJS.ProcessEnv; delivery?: MailDelivery; telegram?: TelegramDelivery; now?: () => Date; read?: ReadReadings;
 }): EnergyLiveHourAlerts => {
   const env = input.env ?? process.env;
   const now = input.now ?? (() => new Date());
   const delivery = input.delivery ?? createMailDelivery(env);
+  const telegram = input.telegram ?? createTelegramDelivery(env);
   const publicBaseUrl = loadPasswordAuthConfig(env).publicBaseUrl;
   const cache = new Map<string, { snapshotId: string | null; at: number; readings: MeterAlertReadings }>();
   const read: ReadReadings = async (metadataStore, projectId, at) => {
@@ -485,6 +505,7 @@ export const createEnergyLiveHourAlerts = (input: {
         const run = await runLiveHourAlerts({
           metadataStore: input.metadataStore, projectId, now: now(), env, read, publicBaseUrl,
           ...(delivery.mode !== "off" ? { send: delivery.send } : {}),
+          ...(telegram.enabled ? { telegram } : {}),
         });
         if (run.opened.length || run.resolved.length || run.emailed.length || run.emailFailures) {
           log.info("live-hour-alerts", { project_id: projectId, measured: run.measured, opened: run.opened.length, resolved: run.resolved.length, emailed: run.emailed.length, email_failures: run.emailFailures });

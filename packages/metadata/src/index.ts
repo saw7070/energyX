@@ -57,6 +57,7 @@ import { allowSixMonthReadingRetention, initializeEnergyIqReadingRetentionSchema
 import { ENERGYIQ_ORGANISATION_ADMIN_ROLE_ID, initializeEnergyIqAccessRoleSchema, upgradeSeededOrganisationAdminRole } from "./energyiq-access-role-store.js";
 import { initializeEnergyIqSavingsChecksSchema, initializeEnergyIqTargetsSchema, migrateEnergyIqTargetsPeakDemand } from "./energyiq-targets-store.js";
 import { initializeEnergyIqBillingPaymentsSchema, initializeEnergyIqBillingSchema } from "./energyiq-billing-store.js";
+import { migrateEnergyIqTelegramAlerts } from "./energyiq-telegram-store.js";
 import { addEnergyIqAiUsageCacheColumns, initializeEnergyIqAiGovernanceSchema } from "./energyiq-ai-governance-store.js";
 import { initializeOrganisationIdentitySchema, OrganisationIdentityStore } from "./organisation-identity-store.js";
 import { AuthTwoStepStore, initializeAuthTwoStepSchema } from "./auth-two-step-store.js";
@@ -79,6 +80,7 @@ export * from "./energyiq-store.js";
 export * from "./energyiq-carbon.js";
 export * from "./energyiq-targets-store.js";
 export * from "./energyiq-billing-store.js";
+export * from "./energyiq-telegram-store.js";
 export * from "./energyiq-ai-governance-store.js";
 export * from "./auth-two-step-store.js";
 export * from "./energyiq-reading-retention-store.js";
@@ -4933,7 +4935,15 @@ const runMigrations = (db: DatabaseSync): void => {
     },
     { atomic: true },
   );
-  // 0063 is reserved for the Telegram alerts built alongside.
+  runSchemaMigration(
+    db,
+    "0063_energyiq_telegram_alerts",
+    "Add each site's Telegram alerts chat and operations chat, the Telegram outbox, and the meters the live offline watch reported",
+    () => {
+      migrateEnergyIqTelegramAlerts(db);
+    },
+    { atomic: true },
+  );
   runSchemaMigration(
     db,
     "0064_energyiq_reading_retention_six_months",

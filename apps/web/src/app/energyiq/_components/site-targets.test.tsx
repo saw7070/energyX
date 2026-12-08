@@ -10,6 +10,7 @@ beforeEach(() => {
   vi.stubGlobal("React", React); (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   vi.spyOn(configApi, "meterAlertSettingsRequest").mockImplementation(async (_projectId, init) =>
     (init?.method === "PUT" ? { ...meterAlertSettings, ...JSON.parse(String(init.body)) } : meterAlertSettings) as never);
+  vi.spyOn(configApi, "telegramAlertsRequest").mockResolvedValue({ projectId: "kl", enabled: false, canEdit: true, alertsChatSet: false, operationsChatSet: false } as never);
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.innerHTML = ""; });
 
