@@ -37,13 +37,10 @@ const FORECAST_CLOSED_CSS = `repeating-linear-gradient(45deg, ${FORECAST_CLOSED}
 const ALWAYS_ON_COLOR = "#8f8a84";
 const num = (value: number, digits = 1) => value.toLocaleString("en-SG", { maximumFractionDigits: digits });
 const hh = (hour: number) => `${String(hour).padStart(2, "0")}:00`;
-/** "wait": nothing to judge yet (too few earlier readings to compare with); it never counts as good or bad. */
-type RowStatus = HealthStatus | "wait";
-const STATUS: Record<RowStatus, { icon: EnergyIconName; chip: string; ring: string }> = {
-  wait: { icon: "info", chip: "bg-slate-50 text-slate-600 ring-slate-200", ring: "border-slate-200" },
-  good: { icon: "check", chip: "bg-emerald-50 text-emerald-700 ring-emerald-200", ring: "border-emerald-200" },
-  watch: { icon: "info", chip: "bg-amber-50 text-amber-800 ring-amber-200", ring: "border-amber-200" },
-  act: { icon: "alert", chip: "bg-rose-50 text-rose-700 ring-rose-200", ring: "border-rose-200" },
+const STATUS: Record<HealthStatus, { icon: EnergyIconName; chip: string }> = {
+  good: { icon: "check", chip: "bg-emerald-50 text-emerald-700 ring-emerald-200" },
+  watch: { icon: "info", chip: "bg-amber-50 text-amber-800 ring-amber-200" },
+  act: { icon: "alert", chip: "bg-rose-50 text-rose-700 ring-rose-200" },
 };
 type StoryText = Translate<keyof typeof storyMessages.en>;
 /** The summary's wording; lights-on hours use the "lights." sentences (daytime use rather than after working hours). */
@@ -53,12 +50,22 @@ function useStoryText(meaning: HoursMeaning): StoryText {
 }
 /** Lights-on hours: daytime use is worth watching from 10% and acting on from 25%; after working hours from 35% and 50%. */
 const closedThresholds = (meaning: HoursMeaning) => meaning === "lights_on" ? { watch: 10, act: 25 } : { watch: 35, act: 50 };
+/**
+ * How a figure is doing, shown beside the figure it judges: good, worth watching, or needing action. `hint` gives the
+ * levels it is judged by. Each check sits where its figure already is, so no separate list repeats the figures.
+ */
+type StepStatus = { status: HealthStatus; hint: string };
+function StatusChip({ status, hint }: StepStatus) {
+  const shared = useMessages(analysisMessages);
+  const look = STATUS[status];
+  return <span title={hint} className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ${look.chip}`}><EnergyIcon name={look.icon} className="h-3.5 w-3.5" />{shared(`status.${status}`)}<span className="sr-only"> — {hint}</span></span>;
+}
 
 type StoryInput = { data: AnalysisData; days: AnalysisDay[]; anomalies: AnalysisAnomaly[]; floor: ReturnType<typeof overnightFloor>; rate: number | null };
 type Story = ReturnType<typeof buildStory>;
 
 /** The numbered steps, by the id each one's section (and its link) has. */
-export type StoryStepId = "story-money" | "story-on" | "story-when" | "story-days" | "story-plan" | "story-health" | "story-ahead";
+export type StoryStepId = "story-money" | "story-on" | "story-when" | "story-days" | "story-plan" | "story-ahead";
 /** At most this many changes recorded on site are shown before and after, newest first. */
 const MAX_CHANGES = 3;
 /** The before and after of each change recorded on site in or before these dates (or still to come, at the latest dates). */
@@ -127,6 +134,8 @@ function buildStory({ data, days, anomalies, floor, rate }: StoryInput, locale: 
     yearlyCost: periodCost != null && days.length ? periodCost * 365 / days.length : null,
     // What never switching off costs, without the meters always on by design: those are meant to run all year.
     alwaysOnYearlyCost: alwaysOn != null && rate != null && alwaysOn - byDesignKw > 0.005 ? (alwaysOn - byDesignKw) * 8760 * rate : null,
+    // Whether that cost leaves any such meter out, so the sentence giving it can say so.
+    alwaysOnByDesign: byDesignKw > 0.005,
     savingKwh: counted.reduce((sum, item) => sum + (item.annualKwh ?? 0), 0), savingCost: rate != null ? counted.reduce((sum, item) => sum + (item.annualCost ?? 0), 0) : null,
     provenKwh: counted.some(item => item.provenKwh != null) ? counted.reduce((sum, item) => sum + (item.provenKwh ?? 0), 0) : null,
     provenCost: rate != null && counted.some(item => item.provenCost != null) ? counted.reduce((sum, item) => sum + (item.provenCost ?? 0), 0) : null,
@@ -145,12 +154,12 @@ export function DecisionSummary(props: StoryInput & { figures?: StoryFigures; ab
   const story = useMemo(() => buildStory({ data: storyData, days, anomalies, floor, rate }, locale), [storyData, days, anomalies, floor, rate, locale]);
   const changes = useMemo(() => changesFor(storyData), [storyData]);
   const t = useStoryText(story.meaning);
-  // Lights-on hours: a calm headline unless daytime use is worth a look.
+  // Lights-on hours: calm wording unless daytime use is worth a look.
   const lightsOk = story.meaning === "lights_on" && story.closedShare * 100 < closedThresholds(story.meaning).watch;
   const { data } = props;
   const money = (amount: number | null) => amount == null || !story.currency ? "—" : withCurrency(story.currency, Math.round(amount).toLocaleString("en-SG"));
   const first = story.plan.find(item => item.counted);
-  // The days that stood out and the health check can send the reader to one day, hour by hour, in step 3.
+  // The days that stood out can send the reader to one day, hour by hour, in step 3.
   const [inspectDay, setInspectDay] = useState<{ date: string; at: number } | null>(null);
   // Scroll only the page area; scrollIntoView would also shift the fixed app shell around it.
   const jump = (id: string) => {
@@ -160,9 +169,12 @@ export function DecisionSummary(props: StoryInput & { figures?: StoryFigures; ab
     scroller.scrollTo({ top: scroller.scrollTop + target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 16, behavior: "smooth" });
   };
   const dates = story.project.dates;
+  // Readings that did not arrive make the totals low: said at the top, and only when enough are missing to matter.
+  const coverage = story.project.coverage;
   const openDay = (date: string) => { setInspectDay({ date, at: Date.now() }); jump("story-when"); };
-  // Like the report and the Overview, the summary leads with the site's average day and its cost; what the dates cost
-  // in all, and how much of it went outside the hours, follows.
+  // Like the report and the Overview, the summary leads with the site's average day and its cost. What the dates cost
+  // in all, and how much of it went outside the hours, is in the tiles under it, so it is written out as the heading
+  // only when the report has no average day to lead with.
   const averageDay = story.report?.averageDay ?? null;
   const headline = story.periodCost != null
     ? rich(t(lightsOk ? "lights.summary.headlineCostOk" : "summary.headlineCost", { days: dates.length }), { name: data.projectName, cost: <Strong>{money(story.periodCost)}</Strong>, closed: <Strong tone="amber">{money(story.closedCost)} ({num(story.closedShare * 100, 0)}%)</Strong> })
@@ -177,12 +189,12 @@ export function DecisionSummary(props: StoryInput & { figures?: StoryFigures; ab
   const [openFigures, setOpenFigures] = useState<ReadonlySet<string>>(() => new Set());
   const allOpen = figureIds.length > 0 && figureIds.every(id => openFigures.has(id));
   const toggleFigures = (id: string) => setOpenFigures(current => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; });
-  // The steps in the report's order, then the checks and the forecast the report does not have.
+  // The steps in the report's order, then the forecast the report does not have.
   // A change recorded on site comes first: proving what it saved is why its readings are being watched.
   const steps = [
     ...(changes.length ? [["story-change", "nav.change"] as const] : []),
     ["story-money", story.periodCost != null ? "nav.money" : "nav.energy"], ["story-on", "nav.on"], ["story-when", "nav.when"],
-    ...(story.report ? [["story-days", "nav.days"] as const] : []), ["story-plan", "nav.plan"], ["story-health", "nav.health"], ["story-ahead", "nav.ahead"],
+    ...(story.report ? [["story-days", "nav.days"] as const] : []), ["story-plan", "nav.plan"], ["story-ahead", "nav.ahead"],
     ...(about ? [["story-about", "nav.about"] as const] : []),
   ] as const;
   return <div className="space-y-8">
@@ -190,7 +202,6 @@ export function DecisionSummary(props: StoryInput & { figures?: StoryFigures; ab
       <div className="px-6 pt-6">
         <p className="text-xs font-semibold uppercase tracking-[0.14em] text-emerald-700">{t("summary.eyebrow")}</p>
         <h2 id="story-title" className="mt-1 max-w-4xl text-xl font-semibold leading-snug text-slate-900 sm:text-2xl">{averageDay ? averageDay.text : headline}</h2>
-        {averageDay && <p className="mt-2 max-w-4xl text-base leading-relaxed text-slate-700">{headline}</p>}
         {story.periodCost != null && story.project.cost?.peak && story.project.cost.amount > 0 && story.project.usageKwh
           ? <p className="mt-2 max-w-3xl text-sm text-slate-600">{t("summary.peak", {
               cost: money(story.project.cost.peak.cost),
@@ -203,16 +214,20 @@ export function DecisionSummary(props: StoryInput & { figures?: StoryFigures; ab
         <Step index={1} label={t(story.periodCost != null ? "step.spent" : "step.used", { days: dates.length })} value={story.periodCost != null ? money(story.periodCost) : `${num(story.split.total, 0)} kWh`}
           note={<>{story.periodCost != null ? `${num(story.project.usageKwh ?? story.split.total, 0)} kWh · ` : null}{shortDate(dates[0]!, locale)} – {shortDate(dates.at(-1)!, locale)}{story.change != null && <> · <span className={story.change > 0 ? "text-amber-700" : "text-emerald-700"}>{t("step.change", { change: `${story.change > 0 ? "+" : ""}${num(story.change)}`, days: dates.length })}</span></>}{story.change == null && storyData.previousTooFew && <> · {t("step.noCompare")}</>}</>} />
         <Step index={2} label={t("step.after")} tone="amber" value={story.periodCost != null ? money(story.closedCost) : `${num(story.closedKwh, 0)} kWh`}
-          note={<>{t(story.periodCost != null ? "step.afterNote" : "step.afterNoteEnergy", { pct: num(story.closedShare * 100, 0) })}{story.alwaysOn != null ? t("step.neverBelow", { kw: num(story.alwaysOn, 1), day: num(story.alwaysOn * 24, 1) }) : null}</>} />
+          note={t(lightsOk ? (story.periodCost != null ? "lights.step.afterNoteOk" : "lights.step.afterNoteEnergyOk") : story.periodCost != null ? "step.afterNote" : "step.afterNoteEnergy", { pct: num(story.closedShare * 100, 0) })} />
         <Step index={3} label={t("step.save")} tone="emerald" value={savingRange(story, money, t)}
           note={story.savingKwh ? <>{story.provenKwh != null && meaningfulLow(story.provenKwh, story.savingKwh)
             ? t("step.saveRange", { low: story.provenCost != null ? money(story.provenCost) : `${num(story.provenKwh, 0)} kWh`, high: story.savingCost != null ? money(story.savingCost) : `${num(story.savingKwh, 0)} kWh` })
             : t("step.saveSwitchOff")}{story.yearlyCost && story.savingCost != null ? t("step.saveShare", { pct: num(story.savingCost / story.yearlyCost * 100, 0), yearly: money(story.yearlyCost) }) : null}{t("step.end")}</> : t("step.none")} />
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
-        <p className="max-w-3xl text-sm text-slate-600">{first ? rich(first.annualCost != null ? t("start.item", { range: itemRange(first, money, t) }) : t("start.itemNoCost"), { title: <span className="font-medium text-slate-900">{first.title}</span> }) : t("start.none")}{story.alwaysOnYearlyCost != null ? t("start.alwaysOn", { cost: money(story.alwaysOnYearlyCost) }) : null}</p>
+        <p className="max-w-3xl text-sm text-slate-600">{first ? rich(t("start.item"), { title: <span className="font-medium text-slate-900">{first.title}</span> }) : t("start.none")}</p>
         <button type="button" onClick={() => jump("story-plan")} className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-700">{t("start.cta")}<EnergyIcon name="arrow" className="h-4 w-4" /></button>
       </div>
+      {coverage != null && coverage < 95 ? <p className="border-t border-slate-200 bg-amber-50/60 px-6 py-3 text-sm text-amber-900">
+        {t("readings.missing", { pct: num(100 - coverage, 0) })}{" "}
+        <Link href={`/energyiq/project-configuration?${new URLSearchParams({ projectId: data.projectId, tab: "devices" })}`} className="font-medium underline">{t("readings.checkDevices")}</Link>
+      </p> : null}
       {story.periodCost == null ? <p className="border-t border-slate-200 bg-amber-50/60 px-6 py-3 text-sm text-amber-900">
         {t("rate.missing")}{" "}
         <Link href={`/energyiq/project-configuration?${new URLSearchParams({ projectId: data.projectId, tab: "tariff" })}`} className="font-medium underline">{t("rate.add")}</Link>
@@ -231,11 +246,10 @@ export function DecisionSummary(props: StoryInput & { figures?: StoryFigures; ab
     <BeforeAfterSection projectId={data.projectId} results={changes} />
     <FiguresContext.Provider value={{ figures: placed, open: openFigures, toggle: toggleFigures }}>
       <MoneySection story={story} data={data} money={money} />
-      <StaysOnSection story={story} money={money} />
+      <StaysOnSection story={story} money={money} floor={props.floor} />
       <WhenSection story={story} money={money} inspect={inspectDay} />
       <DaysSection story={story} onInspectDay={openDay} />
       <PlanSection story={story} data={data} money={money} />
-      <HealthSection story={story} data={data} anomalies={props.anomalies} floor={props.floor} onJump={jump} onInspectDay={openDay} />
       <AheadSection story={story} data={data} />
     </FiguresContext.Provider>
     {about && <StoryCard id="story-about" title={t("about.title")} takeaway={t("about.takeaway")}><div className="space-y-4">{about}</div></StoryCard>}
@@ -278,14 +292,14 @@ function BaselineTag({ viewBox, text, colour }: { viewBox?: { x?: number; y?: nu
     <text x={x} y={y} fill={colour} fontSize={11} fontWeight={600}>{text}</text>
   </g>;
 }
-function StoryCard({ id, step, title, takeaway, said = {}, children }: { id: string; step?: number; title: string; takeaway: ReactNode; said?: StepSaid; children: ReactNode }) {
+function StoryCard({ id, step, title, takeaway, status, said = {}, children }: { id: string; step?: number; title: string; takeaway: ReactNode; status?: StepStatus | undefined; said?: StepSaid; children: ReactNode }) {
   const figures = useContext(FiguresContext);
   const figure = figures?.figures[id as StoryStepId];
   return <section id={id} aria-labelledby={`${id}-title`} className="scroll-mt-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
     <div className="mb-5 flex items-start gap-3">
       {step != null && <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-900 text-xs font-semibold text-white">{step}</span>}
       <div>
-        <h2 id={`${id}-title`} className="text-lg font-semibold text-slate-900">{title}</h2>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1"><h2 id={`${id}-title`} className="text-lg font-semibold text-slate-900">{title}</h2>{status && <StatusChip {...status} />}</div>
         <p className="mt-1 max-w-4xl text-sm leading-relaxed text-slate-600">{takeaway}</p>
       </div>
     </div>
@@ -415,7 +429,7 @@ function WhenSection({ story, money, inspect }: { story: Story; money: (amount: 
   const complete = (day: AnalysisDay) => story.completeDates.has(day.date);
   // Single-day view: any date in the period, defaulting to the latest day with complete readings.
   const [date, setDate] = useState(() => [...story.days].reverse().find(complete)?.date ?? story.days.at(-1)?.date ?? "");
-  // Opening a day from the days that stood out or the health check switches this step to that single day.
+  // Opening a day from the days that stood out switches this step to that single day.
   useEffect(() => { if (inspect?.date) { setDayType("day"); setDate(inspect.date); } }, [inspect?.date, inspect?.at]);
   const dayIndex = story.days.findIndex(day => day.date === date);
   const pickedDay = story.days[dayIndex];
@@ -459,7 +473,10 @@ function WhenSection({ story, money, inspect }: { story: Story; money: (amount: 
     bucket: <span className="font-medium text-slate-900">{bucketLabel(biggestClosed).toLowerCase()}</span>,
   })}{lighting && barPct !== sharePct ? <>{space}{t("lights.when.barNote", { pct: barPct, minutes: ON_TIME_MARGIN_MINUTES })}</> : null}{pattern ? <>{space}<Rich text={pattern} /></> : null}</>;
   const dayOptions = [...averages.map(type => [type, type === "all" ? "when.allAvg" : type === "weekend" ? "when.weekendAvg" : "when.weekdayAvg"] as const), ["day", "when.singleDay"] as const];
-  return <StoryCard id="story-when" step={3} title={t("when.title")} takeaway={takeaway}>
+  // How large that share is, judged here where it is given.
+  const levels = closedThresholds(story.meaning);
+  const status: StepStatus | undefined = story.split.total > 0 ? { status: statusFor(story.closedShare * 100, levels.watch, levels.act), hint: t("status.hintClosed") } : undefined;
+  return <StoryCard id="story-when" step={3} title={t("when.title")} takeaway={takeaway} status={status}>
     <div className="mb-2 flex h-9 w-full overflow-hidden rounded-lg" role="img" aria-label={joinText(segments.map(bucket => `${bucketLabel(bucket)} ${num(story.split.kwh[bucket] / story.split.total * 100, 0)}%`), locale)}>
       {segments.map(bucket => { const pct = story.split.kwh[bucket] / story.split.total * 100; return <div key={bucket} className="flex items-center justify-center border-r-2 border-white text-xs font-semibold text-white last:border-r-0" style={{ width: `${pct}%`, background: TIME_BUCKET_COLORS[bucket] }}>{pct >= 8 ? `${num(pct, 0)}%` : ""}</div>; })}
     </div>
@@ -526,8 +543,9 @@ function DaytimeLights({ daytime }: { daytime: NonNullable<SiteReport["daytime"]
   </div>;
 }
 
-function StaysOnSection({ story, money }: { story: Story; money: (amount: number | null) => string }) {
+function StaysOnSection({ story, money, floor }: { story: Story; money: (amount: number | null) => string; floor: ReturnType<typeof overnightFloor> }) {
   const t = useStoryText(story.meaning);
+  const { locale } = useEnergyIqLocale();
   const [all, setAll] = useState(false);
   const rows = all ? story.closedUse : story.closedUse.slice(0, 8);
   const yearly = (kw: number) => kw * story.closedHoursPerYear;
@@ -545,6 +563,7 @@ function StaysOnSection({ story, money }: { story: Story; money: (amount: number
   const takeaway = story.closedUse.length ? <>{t("on.takeaway", { pct: num(covered / Math.max(closedTotal, 0.001) * 100, 0) })}{lead ? rich(t("on.takeawayLead", { kw: num(lead.closedKw, 2), day: perDay(lead.closedKw) }), { name: <span className="font-medium text-slate-900">{lead.name}</span> }) : null}</> : t("on.noCircuits");
   return <StoryCard id="story-on" step={2} title={t("on.title")} takeaway={takeaway}>
     {story.report?.daytime && <DaytimeLights daytime={story.report.daytime} />}
+    <AlwaysOnLine story={story} money={money} floor={floor} locale={locale} />
     {story.closedUse.length ? <>
       <div className="overflow-x-auto"><table className="w-full min-w-[720px] text-sm">
         <thead><tr className="border-b border-slate-200 text-left text-sm text-slate-600"><th className="py-2 pr-3 font-medium">{t("on.colName")}</th><th className="px-3 py-2 font-medium">{t("on.colArea")}</th><th className="px-3 py-2 font-medium">{t("on.colPower")}</th><th className="px-3 py-2 text-right font-medium">{t(story.rate != null ? "on.colCost" : "on.colEnergy")}</th><th className="px-3 py-2 text-right font-medium">{t("on.colShare")}</th><th className="py-2 pl-3 font-medium">{t("on.colMeaning")}</th></tr></thead>
@@ -564,6 +583,26 @@ function StaysOnSection({ story, money }: { story: Story; money: (amount: number
 }
 
 /**
+ * The load that never switches off: how large it is, what it costs a year, and how it compares with the lowest level
+ * the site has already held. The one place on the page these are given.
+ */
+function AlwaysOnLine({ story, money, floor, locale }: { story: Story; money: (amount: number | null) => string; floor: ReturnType<typeof overnightFloor>; locale: EnergyIqLocale }) {
+  const t = useStoryText(story.meaning);
+  if (story.alwaysOn == null) return null;
+  const gap = floor ? (story.alwaysOn - floor.bestKw) / Math.max(floor.bestKw, 0.001) * 100 : null;
+  const best = floor ? { kw: num(floor.bestKw, 2), date: shortDate(floor.bestTo, locale), pct: num(gap!, 0) } : null;
+  const sentences = [
+    t("on.alwaysOn", { kw: num(story.alwaysOn, 2), day: num(story.alwaysOn * 24, 1) }),
+    ...(story.alwaysOnYearlyCost != null ? [t(story.alwaysOnByDesign ? "on.alwaysOnCostLess" : "on.alwaysOnCost", { cost: money(story.alwaysOnYearlyCost) })] : []),
+    ...(best ? [gap! >= 10 ? t("on.floorHigher", best) : gap! < 1 ? t("on.floorAt") : t("on.floorWithin", best)] : []),
+  ];
+  return <div data-always-on className="mb-5 flex max-w-4xl flex-wrap items-start gap-x-3 gap-y-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-relaxed text-slate-700">
+    <p className="min-w-0 flex-1 basis-80">{sentences.join(locale === "zh-Hans" ? "" : " ")}</p>
+    {gap != null && <StatusChip status={statusFor(gap, 10, 25)} hint={t("status.hintAlwaysOn")} />}
+  </div>;
+}
+
+/**
  * The days that used clearly more or less than a usual day, each with the group or circuit behind it: the site
  * report's own block, word for word. Each day opens hour by hour in step 3.
  */
@@ -576,51 +615,10 @@ function DaysSection({ story, onInspectDay }: { story: Story; onInspectDay: (dat
   return <StoryCard id="story-days" step={4} title={standout.title} takeaway={found ? t("days.takeaway") : standout.note}>
     {found && <ul className="space-y-2">{standout.items.map(item => <li key={item.date} className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800">
       <p className="max-w-3xl leading-relaxed">{item.text}</p>
-      <button type="button" onClick={() => onInspectDay(item.date)} aria-label={t("health.openDay", { day: dateWithDayYear(item.date, locale) })} className="shrink-0 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-50">{t("days.open")} →</button>
+      <button type="button" onClick={() => onInspectDay(item.date)} aria-label={t("days.openDay", { day: dateWithDayYear(item.date, locale) })} className="shrink-0 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-50">{t("days.open")} →</button>
     </li>)}</ul>}
     {found && standout.note && <p className="mt-3 text-sm text-slate-600">{standout.note}</p>}
     <p className="mt-3 text-sm text-slate-500">{standout.rule}</p>
-  </StoryCard>;
-}
-
-function HealthSection({ story, data, anomalies, floor, onJump, onInspectDay }: { story: Story; data: AnalysisData; anomalies: AnalysisAnomaly[]; floor: ReturnType<typeof overnightFloor>; onJump: (id: string) => void; onInspectDay: (date: string) => void }) {
-  const t = useStoryText(story.meaning);
-  const shared = useMessages(analysisMessages);
-  const { locale } = useEnergyIqLocale();
-  const coverage = story.project.coverage;
-  const gap = story.alwaysOn != null && floor ? (story.alwaysOn - floor.bestKw) / Math.max(floor.bestKw, 0.001) * 100 : null;
-  type HealthAction = { label: string; onClick?: () => void; href?: string };
-  const items: Array<{ title: string; status: RowStatus; value: string; text: string; days?: string[]; actions?: HealthAction[] }> = [
-    { title: t("health.unusual"), status: anomalies.length >= 3 ? "act" : anomalies.length ? "watch" : "good", value: `${anomalies.length}`,
-      text: anomalies.length ? t("health.unusualSome", { days: joinText(anomalies.slice(0, 3).map(item => shortDate(item.date, locale)), locale) + (anomalies.length > 3 ? "…" : "") }) : t("health.unusualNone"),
-      ...(anomalies.length ? { days: anomalies.slice(0, 4).map(item => item.date) } : {}) },
-    { title: t("health.closedShare"), status: statusFor(story.closedShare * 100, closedThresholds(story.meaning).watch, closedThresholds(story.meaning).act), value: `${num(story.closedShare * 100, 0)}%`,
-      text: story.closedShare * 100 >= closedThresholds(story.meaning).watch ? t(story.rate != null ? "health.closedHigh" : "health.closedHighEnergy") : t("health.closedOk"), actions: [{ label: t("health.seeStaysOn"), onClick: () => onJump("story-on") }] },
-    ...(gap != null ? [{ title: t("health.alwaysOn"), status: statusFor(gap, 10, 25), value: t("health.alwaysOnValue", { now: num(story.alwaysOn!, 2), best: num(floor!.bestKw, 2) }),
-      text: gap >= 10 ? t("health.floorHigher", { kw: num(floor!.bestKw, 2), date: shortDate(floor!.bestTo, locale), pct: num(gap, 0) }) : gap < 1 ? t("health.floorAt") : t("health.floorWithin", { pct: num(gap, 0) }), actions: [{ label: t("health.seeStaysOn"), onClick: () => onJump("story-on") }] }] : []),
-    ...(story.change != null ? [{ title: t("health.change", { days: story.days.length }), status: statusFor(story.change, 5, 15), value: `${story.change > 0 ? "+" : ""}${num(story.change)}%`,
-      text: story.change >= 5 ? t("health.rising") : story.change <= -5 ? t("health.falling") : t("health.steady"), actions: [{ label: t("health.compareDays"), onClick: () => onJump("story-when") }] }] : []),
-    ...(story.change == null && data.previousTooFew ? [{ title: t("health.change", { days: story.days.length }), status: "wait" as const, value: "—",
-      text: t("health.changeTooFew", { pct: num(data.previousTooFew.coverage, 0), days: story.days.length }) }] : []),
-    ...(coverage != null ? [{ title: t("health.readings"), status: statusFor(100 - coverage, 5, 20), value: `${num(coverage, 1)}%`,
-      text: coverage >= 95 ? t("health.readingsOk") : t("health.readingsMissing", { pct: num(100 - coverage, 0) }),
-      ...(coverage >= 95 ? {} : { actions: [{ label: t("health.checkDevices"), href: `/energyiq/project-configuration?${new URLSearchParams({ projectId: data.projectId, tab: "devices" })}` }] }) }] : []),
-  ];
-  const worst = items.some(item => item.status === "act") ? "act" : items.some(item => item.status === "watch") ? "watch" : "good";
-  const acting = items.filter(item => item.status === "act").length;
-  return <StoryCard id="story-health" step={6} title={t("health.title")} takeaway={worst === "good" ? t("health.allGood") : worst === "watch" ? t("health.watch") : t(acting === 1 ? "health.act.one" : "health.act.other", { count: acting })}>
-    <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{items.map(item => { const look = STATUS[item.status]; return <li key={item.title} className={`rounded-xl border bg-white p-4 ${look.ring}`}>
-      <div className="flex items-start justify-between gap-3"><p className="text-sm font-medium text-slate-900">{item.title}</p><span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ${look.chip}`}><EnergyIcon name={look.icon} className="h-3.5 w-3.5" />{shared(`status.${item.status}`)}</span></div>
-      <p className="mt-2 text-xl font-semibold tabular-nums text-slate-900">{item.value}</p>
-      <p className="mt-1 text-sm leading-relaxed text-slate-600">{item.text}</p>
-      {(item.days?.length || item.actions?.length) && <div className="mt-3 flex flex-wrap gap-1.5">
-        {item.days?.map(day => <button key={day} type="button" onClick={() => onInspectDay(day)} aria-label={t("health.openDay", { day: dateWithDayYear(day, locale) })} className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-50">{shortDate(day, locale)} →</button>)}
-        {item.actions?.map(action => action.href
-          ? <Link key={action.label} href={action.href} className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-50">{action.label} →</Link>
-          : <button key={action.label} type="button" onClick={action.onClick} className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-50">{action.label} →</button>)}
-      </div>}
-    </li>; })}</ul>
-    <p className="mt-3 text-sm text-slate-600">{t("health.thresholds")}{data.previous ? "" : t("health.noPrevious")}</p>
   </StoryCard>;
 }
 
@@ -652,8 +650,8 @@ function AheadSection({ story, data }: { story: Story; data: AnalysisData }) {
   const kwh = (value: number) => Math.round(value).toLocaleString(intlLocale(locale));
   const money = (value: number, currency: string) => `${currency} ${Math.round(value).toLocaleString(intlLocale(locale))}`;
   const monthName = (date: string) => new Intl.DateTimeFormat(intlLocale(locale), { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(`${date}T00:00:00Z`));
-  if (policies === null) return <StoryCard id="story-ahead" step={7} title={t("title")} takeaway={t("loading")}><p className="text-sm text-slate-600" role="status">{t("loading")}</p></StoryCard>;
-  if (!forecast) return <StoryCard id="story-ahead" step={7} title={t("title")} takeaway={t("unavailable")}>
+  if (policies === null) return <StoryCard id="story-ahead" step={6} title={t("title")} takeaway={t("loading")}><p className="text-sm text-slate-600" role="status">{t("loading")}</p></StoryCard>;
+  if (!forecast) return <StoryCard id="story-ahead" step={6} title={t("title")} takeaway={t("unavailable")}>
     <p className="max-w-3xl text-sm leading-relaxed text-slate-600">{t("unavailable.body", { days: story.days.length })}</p>
     <Link href={`/energyiq/project-configuration?${new URLSearchParams({ projectId: data.projectId, tab: "devices" })}`} className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50">{t("unavailable.action")} <EnergyIcon name="arrow" className="h-3.5 w-3.5" /></Link>
   </StoryCard>;
@@ -683,7 +681,7 @@ function AheadSection({ story, data }: { story: Story; data: AnalysisData }) {
     ...story.days.map(day => ({ date: day.date, kwh: day.totalKwh ?? 0, actual: true, open: day.dayType === "weekday", name: day.holidayName, kind: null as CalendarDayKind | null, shortHours: undefined as number | undefined })),
     ...forecast.days.map(day => ({ date: day.date, kwh: day.kwh, actual: false, open: day.open, name: day.name, kind: day.kind, shortHours: day.shortHours })),
   ];
-  return <StoryCard id="story-ahead" step={7} title={t("title")} takeaway={t("takeaway", { month, kwh: kwh(forecast.kwh.mid), cost: cost ? t("takeawayCost", { cost: money(cost.mid, cost.currency) }) : "" })}>
+  return <StoryCard id="story-ahead" step={6} title={t("title")} takeaway={t("takeaway", { month, kwh: kwh(forecast.kwh.mid), cost: cost ? t("takeawayCost", { cost: money(cost.mid, cost.currency) }) : "" })}>
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
       <div className="rounded-xl border border-slate-200 bg-white p-4">
         <p className="text-sm text-slate-600">{t("expected", { month })}</p>

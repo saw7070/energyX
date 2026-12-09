@@ -98,8 +98,11 @@ describe("Analysis page in other languages", () => {
   it("tells the decision summary in Chinese, with the money in the right place in each sentence", async () => {
     const page = await render("zh-Hans", <DecisionSummary data={data} days={scopeDays(project, data.holidays)} anomalies={[]} floor={null} rate={0.3} />);
     // 246 kWh of 516 was used while closed: SGD 74 of SGD 155.
-    expect(page.text()).toContain("Office在 7 天内花了 S$155 电费，其中 S$74 (48%) 用在非营业时间。");
-    for (const text of ["简要结论", "1 · 钱花在哪里", "按区域", "按用电类型", "营业时间为 09:00–18:00。", "非营业时间关闭 Lobby TV", "每年 6,414 个非营业小时 × SGD 0.30/kWh", "健康检查", "节省计划", "单日", "核实事项——不计入总数"]) expect(page.text()).toContain(text);
+    for (const text of ["7 天的电费S$155", "S$74占电费的 48% · 晚上、夜间、周末和公共假期", "从不关闭的用电为 2 kW（约每天 48 kWh）。单是它每年就要花费约 S$5,256。"]) expect(page.text()).toContain(text);
+    for (const text of ["简要结论", "1 · 钱花在哪里", "按区域", "按用电类型", "营业时间为 09:00–18:00。", "非营业时间关闭 Lobby TV", "每年 6,414 个非营业小时 × SGD 0.30/kWh", "6 · 下月用电预测", "节省计划", "单日", "核实事项——不计入总数"]) expect(page.text()).toContain(text);
+    // The checks sit on the steps they judge, with the levels they are judged by, in Chinese.
+    expect(page.text()).not.toContain("健康检查");
+    expect(page.host.querySelector('#story-when [title="非营业时间用电占比：35% 起为“留意”，50% 起为“需处理”。"]')).not.toBeNull();
     expect(page.host.querySelector('[aria-label="“插座与设备用电”是什么意思？"]')).not.toBeNull();
     expect(page.host.querySelector('nav[aria-label="本页内容"]')).not.toBeNull();
     expect(page.text()).not.toMatch(/Where the money goes|after working hours|Savings plan/);
@@ -114,10 +117,12 @@ describe("Analysis page in other languages", () => {
     };
     const ms = await render("ms", <AnalysisView projectId="office" />);
     expect(ms.host.querySelector("h1")?.textContent).toBe("Analisis");
-    for (const text of ["Gambaran keseluruhan / Analisis", "4 minggu terkini", "Guna", "Office membelanjakan S$155 untuk elektrik dalam 7 hari.", "Ke mana wang dibelanjakan", "Tunjukkan angka", "Tentang angka ini", "Jana laporan penuh"]) expect(ms.text()).toContain(text);
+    for (const text of ["Gambaran keseluruhan / Analisis", "4 minggu terkini", "Guna", "Dibelanjakan dalam 7 hariS$155", "Beban yang tidak pernah dimatikan ialah 2 kW (kira-kira 48 kWh sehari). Beban ini sahaja menelan kos kira-kira S$5,256 setahun.", "6 · Ramalan bulan hadapan", "Ke mana wang dibelanjakan", "Tunjukkan angka", "Tentang angka ini", "Jana laporan penuh"]) expect(ms.text()).toContain(text);
     expect(ms.host.querySelector('input[aria-label="Dari"]')).not.toBeNull();
     await showAll(ms, "Tunjukkan semua angka");
-    for (const text of ["Sembunyikan angka", "Sembunyikan semua angka", "Trend jumlah harian", "Sorotan utama", "Bahagian tenaga", "Aliran tenaga: tapak → ruang → kegunaan", "Hari tipikal, jam demi jam", "Penggunaan harian sepintas lalu", "10 litar teratas", "Lokasi paling banyak guna: Level 1, 516 kWh (100% daripada jumlah).", "semua jenis hari: 0 hari bekerja, 0 hujung minggu"]) expect(ms.text()).toContain(text);
+    for (const text of ["Sembunyikan angka", "Sembunyikan semua angka", "Trend jumlah harian", "Sorotan utama", "Bahagian tenaga", "Aliran tenaga: tapak → ruang → kegunaan", "Hari tipikal, jam demi jam", "10 litar teratas", "semua jenis hari: 0 hari bekerja, 0 hujung minggu"]) expect(ms.text()).toContain(text);
+    // What a step already says is not said again under it.
+    expect(ms.text()).not.toMatch(/Penggunaan harian sepintas lalu|Lokasi paling banyak guna|Semakan kesihatan/);
     // The separate detailed analysis and its written recap are gone.
     expect(ms.text()).not.toMatch(/Analisis terperinci|Ringkasan eksekutif|Ringkasan penemuan/);
     // Step 1 already says Level 1 takes 100% of the bill, so the flow chart does not say it again.
@@ -130,7 +135,8 @@ describe("Analysis page in other languages", () => {
     for (const text of ["概览 / 用电分析", "最近 4 周", "应用", "2026年8月10日–16日", "显示详细数据", "关于这些数据", "生成完整报告"]) expect(zh.text()).toContain(text);
     expect(zh.host.querySelector('form[aria-label="日期"]')).not.toBeNull();
     await showAll(zh, "显示全部详细数据");
-    for (const text of ["隐藏详细数据", "每日总用电趋势", "重点数据", "电价：0.3 SGD/kWh（未含税）。", "用电占比", "用电流向：全场 → 空间 → 用途", "每日用电一览", "用电最多的位置：Level 1，516 kWh（占总数 100%）。", "全部日子：工作日 0 天，周末 0 天"]) expect(zh.text()).toContain(text);
+    for (const text of ["隐藏详细数据", "每日总用电趋势", "重点数据", "电价：0.3 SGD/kWh（未含税）。", "用电占比", "用电流向：全场 → 空间 → 用途", "全部日子：工作日 0 天，周末 0 天"]) expect(zh.text()).toContain(text);
+    expect(zh.text()).not.toMatch(/每日用电一览|用电最多的位置|健康检查/);
     expect(zh.text()).not.toMatch(/详细分析|执行摘要|发现摘要/);
     expect(zh.text()).toMatch(/全场来看，.+ 是最大的用途（100%）。/);
     expect(zh.text()).not.toContain("Level 1 用了全场 100% 的电。");
