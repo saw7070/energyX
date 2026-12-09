@@ -401,6 +401,11 @@ export const handleEnergyApiRequest = async (
       const { handleSystemHealthApi } = await import("./energy-system-health.js");
       return await handleSystemHealthApi(context, user);
     }
+    if (segments[0] === "admin" && segments[1] === "telegram-bot") {
+      const { handleTelegramBotAdminApi } = await import("./energy-telegram-bot-api.js");
+      const response = await handleTelegramBotAdminApi(request, segments, context, user, { readJsonBody });
+      if (response) return response;
+    }
     if (segments[0] === "ai" || (segments[0] === "admin" && segments[1] === "ai")) {
       const { handleAiApi } = await import("./energy-ai-api.js");
       const response = await handleAiApi(request, segments, context, user, { readJsonBody });

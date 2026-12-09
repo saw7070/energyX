@@ -10,7 +10,7 @@ export type TelegramFailureReason = "not-configured" | "chat-not-found" | "bot-n
 
 export type TelegramAlertsDto = {
   projectId: string;
-  /** Whether the server has a Telegram bot token; without one nothing is sent. */
+  /** Whether there is a Telegram bot token (saved in Admin console → Telegram bot, or the server setting); without one nothing is sent. */
   enabled: boolean;
   canEdit: boolean;
   alertsChatSet: boolean;

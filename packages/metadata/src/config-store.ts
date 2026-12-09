@@ -306,6 +306,22 @@ export class EncryptedSecretStore {
     return value;
   }
 
+  /**
+   * Where one owner's secrets are kept in a scope, newest first, without decrypting anything. For a platform-wide
+   * secret (such as the Telegram bot token), which whoever saves it last owns.
+   */
+  listByOwner(input: { workspace_id: string; owner_kind: string; owner_id: string }): Array<{ ref: string; user_id: string; updated_at: string }> {
+    return this.db.prepare(`
+      SELECT ref, user_id, updated_at FROM encrypted_secrets
+      WHERE workspace_id = ? AND owner_kind = ? AND owner_id = ?
+      ORDER BY updated_at DESC, ref DESC
+    `).all(input.workspace_id, input.owner_kind, input.owner_id).map((row) => ({
+      ref: requiredString(row, "ref"),
+      user_id: requiredString(row, "user_id"),
+      updated_at: requiredString(row, "updated_at"),
+    }));
+  }
+
   /** Delete a secret owned by the current workspace and user. */
   delete(input: { ref: string; workspace_id: string; user_id: string }): void {
     this.db.prepare("DELETE FROM encrypted_secrets WHERE ref = ? AND workspace_id = ? AND user_id = ?")

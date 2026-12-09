@@ -61,6 +61,8 @@ export const AUDIT_EVENT_LABELS: Readonly<Record<string, string>> = {
   "energyiq.ai_blocked": "AI request refused",
   "energyiq.ai_settings_changed": "Changed AI settings",
   "energyiq.platform_config_changed": "Changed a platform setting",
+  "energyiq.platform_telegram_bot_saved": "Saved the Telegram bot token",
+  "energyiq.platform_telegram_bot_removed": "Removed the Telegram bot token",
   "energyiq.audit_retention_applied": "Removed audit records past the retention period",
 };
 

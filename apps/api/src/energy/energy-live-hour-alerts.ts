@@ -67,7 +67,8 @@ import {
   type MeterAlertChanges,
   type MeterAlertReadings,
 } from "./energy-meter-alerts.js";
-import { createTelegramDelivery, type TelegramDelivery } from "./energy-telegram-delivery.js";
+import type { TelegramDelivery } from "./energy-telegram-delivery.js";
+import { createPlatformTelegramDelivery } from "./energy-telegram-token.js";
 import { queueTelegramMessages, sendTelegramMessages, telegramChatsSet } from "./energy-telegram-outbox.js";
 
 const log = logger.child({ component: "live-hour-alert" });
@@ -486,7 +487,7 @@ export const createEnergyLiveHourAlerts = (input: {
   const env = input.env ?? process.env;
   const now = input.now ?? (() => new Date());
   const delivery = input.delivery ?? createMailDelivery(env);
-  const telegram = input.telegram ?? createTelegramDelivery(env);
+  const telegram = input.telegram ?? createPlatformTelegramDelivery(input.metadataStore, env);
   const publicBaseUrl = loadPasswordAuthConfig(env).publicBaseUrl;
   const cache = new Map<string, { snapshotId: string | null; at: number; readings: MeterAlertReadings }>();
   const read: ReadReadings = async (metadataStore, projectId, at) => {

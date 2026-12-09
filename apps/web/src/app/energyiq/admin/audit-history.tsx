@@ -80,6 +80,8 @@ export const AUDIT_EVENT_LABELS: Record<string, string> = {
   "energyiq.user_erased": "Erased a person's personal data",
   "energyiq.support_access": "Support looked at or changed a client's data",
   "energyiq.platform_config_changed": "Changed a platform setting",
+  "energyiq.platform_telegram_bot_saved": "Saved the Telegram bot token",
+  "energyiq.platform_telegram_bot_removed": "Removed the Telegram bot token",
   "energyiq.audit_retention_applied": "Removed audit records past the retention period",
   ...ORGANISATION_SIGN_IN_AUDIT_LABELS,
 };
