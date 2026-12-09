@@ -1,6 +1,7 @@
 import {
   ENERGYIQ_VIEWER_ROLE_ID,
   type EnergyIqAccessRoleRecord,
+  type EnergyIqProjectRegion,
   type EnergyIqRole,
   type EnergyIqRolePermissions,
   type MetadataStore,
@@ -11,7 +12,7 @@ import { randomUUID } from "node:crypto";
 
 import { AuthError, type AuthService } from "../auth/service.js";
 import { BOOTSTRAP_WORKSPACE_IDS } from "./energy-bootstrap.js";
-import { deleteEnergyProject, renameEnergyProject, setEnergyProjectArchived } from "./energy-project-lifecycle.js";
+import { deleteEnergyProject, renameEnergyProject, setEnergyProjectArchived, setEnergyProjectRegion } from "./energy-project-lifecycle.js";
 import {
   moveEnergyProjectToWorkspace,
   type EnergyProjectMoveFactStore,
@@ -169,6 +170,12 @@ export class EnergyAdminAccessService {
     // The Organisation in the event puts it on that client's Activity page too.
     if (changed) this.audit("energyiq.project_renamed", input.actorUserId, result);
     return { organisations: this.listOrganisations() };
+  }
+
+  setProjectRegion(input: { actorUserId: string; projectId: string; region: EnergyIqProjectRegion }): { region: EnergyIqProjectRegion } {
+    const { changed, ...result } = setEnergyProjectRegion({ metadataStore: this.metadataStore, ...input });
+    if (changed) this.audit("energyiq.project_region_changed", input.actorUserId, result);
+    return { region: result.region };
   }
 
   async deleteProject(input: { actorUserId: string; projectId: string; confirmName: string }): Promise<{ organisations: EnergyAdminOrganisationDto[] }> {

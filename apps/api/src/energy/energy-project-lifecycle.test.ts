@@ -91,6 +91,32 @@ describe("renaming projects and clients", () => {
     expect(metadata.energyIq.getProject("site-1").name).toHaveLength(200);
   });
 
+  it("sets the country of an existing site, records the change once, and refuses anything but Singapore or a Malaysian state", () => {
+    const { metadata, service, org } = setup();
+    expect(metadata.energyIq.getProject("site-1").region).toBeUndefined();
+    expect(service.setProjectRegion({ actorUserId: "dev-user", projectId: "site-1", region: { country: "MY", state: " png " } }))
+      .toEqual({ region: { country: "MY", state: "PNG" } });
+    expect(metadata.energyIq.getProject("site-1").region).toEqual({ country: "MY", state: "PNG" });
+    expect(auditOf(metadata, "energyiq.project_region_changed")).toEqual([
+      { projectId: "site-1", workspaceId: org.id, previous: null, region: { country: "MY", state: "PNG" } },
+    ]);
+    // The same place again changes nothing and records nothing.
+    service.setProjectRegion({ actorUserId: "dev-user", projectId: "site-1", region: { country: "MY", state: "PNG" } });
+    expect(auditOf(metadata, "energyiq.project_region_changed")).toHaveLength(1);
+
+    expect(() => service.setProjectRegion({ actorUserId: "dev-user", projectId: "site-1", region: { country: "TH" as "MY" } }))
+      .toThrow(expect.objectContaining({ status: 400 }));
+    expect(() => service.setProjectRegion({ actorUserId: "dev-user", projectId: "site-1", region: { country: "SG", state: "PNG" } }))
+      .toThrow(expect.objectContaining({ status: 400 }));
+    expect(() => service.setProjectRegion({ actorUserId: "dev-user", projectId: "missing", region: { country: "MY" } }))
+      .toThrow(expect.objectContaining({ status: 404 }));
+    expect(metadata.energyIq.getProject("site-1").region).toEqual({ country: "MY", state: "PNG" });
+
+    service.setProjectRegion({ actorUserId: "dev-user", projectId: "site-1", region: { country: "SG" } });
+    expect(metadata.energyIq.getProject("site-1").region).toEqual({ country: "SG" });
+    expect(auditOf(metadata, "energyiq.project_region_changed").at(-1)).toMatchObject({ previous: { country: "MY", state: "PNG" }, region: { country: "SG" } });
+  });
+
   it("renames a client without changing whether it is enabled", () => {
     const { metadata, service, org } = setup();
     const renamed = service.updateOrganisation({ actorUserId: "dev-user", id: org.id, name: "Seng Kang Town Council" });

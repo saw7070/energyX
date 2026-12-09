@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { EnergyTariffScheduleRevisionDto } from "../../../lib/config-api";
-import { nextRateDraft, rateDraftsFromRevision, rateEntriesForSave, zonedMidnight, type RateDraft } from "./electricity-rate-editor";
+import { draftWithOwnPrice, draftWithPlan, nextRateDraft, rateDraftsFromRevision, rateEntriesForSave, tariffPresetsFor, zonedMidnight, type RateDraft } from "./electricity-rate-editor";
 
 const TZ = "Asia/Singapore";
 const revision: EnergyTariffScheduleRevisionDto = {
@@ -99,3 +99,39 @@ describe("time-of-use rates", () => {
     expect(rateDraftsFromRevision(undefined, "Asia/Singapore")[0]).toMatchObject({ currency: "SGD", basis: "tax_exclusive", taxName: "GST" });
   });
 });
+
+describe("filling a rate from a published tariff", () => {
+  const preset = (id: string, region?: { country: "SG" | "MY" }) => tariffPresetsFor(region).find(item => item.id === id)!;
+
+  it("offers the TNB plans for a Malaysian site and SP Group's tariff for any other", () => {
+    expect(tariffPresetsFor({ country: "MY" }).map(item => item.id)).toEqual(["my-tnb-lv-general", "my-tnb-lv-tou", "my-tnb-mv-general", "my-tnb-mv-tou"]);
+    expect(tariffPresetsFor().map(item => item.id)).toEqual(["sg-sp-regulated"]);
+  });
+
+  it("turns a period that started in S$ into the TNB plan in ringgit, keeping its dates and location", () => {
+    const filled = draftWithPlan(draft({ key: "p1", owner: "level-1", from: "2026-01-01", to: "2026-11-30" }), preset("my-tnb-lv-general", { country: "MY" }));
+    expect(filled).toMatchObject({ key: "p1", owner: "level-1", from: "2026-01-01", to: "2026-11-30", currency: "MYR", rate: "0.5435", basis: "" });
+    expect(filled.peak).toBeUndefined();
+    expect(filled.fixedCharges).toEqual([{ label: "Retail charge", amount: 20, unit: "per_month" }]);
+    expect(filled.plan).toMatchObject({ id: "my-tnb-lv-general", label: "TNB Low voltage – General" });
+    const [entry] = rateEntriesForSave([filled], "Asia/Kuala_Lumpur");
+    expect(entry).toMatchObject({ currency: "MYR", ratePerKwh: 0.5435, plan: { id: "my-tnb-lv-general" } });
+    expect(entry).not.toHaveProperty("tax");
+  });
+
+  it("fills peak and off-peak prices and hours for Time of Use, and drops them again for a flat plan", () => {
+    const tou = draftWithPlan(draft({}), preset("my-tnb-lv-tou", { country: "MY" }));
+    expect(tou).toMatchObject({ rate: "0.5175", peak: { rate: "0.5584", days: ["monday", "tuesday", "wednesday", "thursday", "friday"], from: "14:00", to: "22:00", holidaysOffPeak: true } });
+    const flat = draftWithPlan(tou, preset("my-tnb-mv-general", { country: "MY" }));
+    expect(flat.peak).toBeUndefined();
+    expect(flat.fixedCharges).toHaveLength(3);
+  });
+
+  it("keeps the typed prices but forgets the plan and its charges for the person's own price", () => {
+    const own = draftWithOwnPrice({ ...draftWithPlan(draft({}), preset("my-tnb-lv-tou", { country: "MY" })), rate: "0.61" });
+    expect(own).toMatchObject({ rate: "0.61", currency: "MYR", peak: { rate: "0.5584" } });
+    expect(own.plan).toBeUndefined();
+    expect(own.fixedCharges).toBeUndefined();
+  });
+});
+
