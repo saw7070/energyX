@@ -122,6 +122,7 @@ import type {
   EnergyBillingSettingsInputDto,
   EnergyBillingTenantInputDto,
 } from "./billing-types";
+import type { TelegramBotStatusDto } from "./telegram-bot-types";
 import { leaveForSignIn } from "./session-ended";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8787";
@@ -379,6 +380,18 @@ export const configApi = {
   },
   getSystemHealth(): Promise<SystemHealthDto> {
     return requestEnvelope<SystemHealthDto>("/api/v1/energy/admin/system-health");
+  },
+  /** Admin → Telegram bot: whether a bot token is set, where it comes from and which bot (never the token). */
+  getTelegramBot(): Promise<TelegramBotStatusDto> {
+    return requestEnvelope<TelegramBotStatusDto>("/api/v1/energy/admin/telegram-bot");
+  },
+  /** Checks the token with Telegram, then saves it encrypted on the server. */
+  saveTelegramBot(token: string): Promise<TelegramBotStatusDto> {
+    return requestEnvelope<TelegramBotStatusDto>("/api/v1/energy/admin/telegram-bot", { method: "PUT", body: JSON.stringify({ token }) });
+  },
+  /** Removes the token saved here; the server setting (if any) applies again. */
+  removeTelegramBot(): Promise<TelegramBotStatusDto> {
+    return requestEnvelope<TelegramBotStatusDto>("/api/v1/energy/admin/telegram-bot", { method: "DELETE" });
   },
   getEnergyAdminAi(): Promise<EnergyAdminAiDto> {
     return requestEnvelope<EnergyAdminAiDto>("/api/v1/energy/admin/ai");

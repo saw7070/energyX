@@ -6,6 +6,7 @@ export {
 } from "./client";
 export { ConfigApiError } from "./types";
 export type * from "./billing-types";
+export type * from "./telegram-bot-types";
 export {
   applyBackendCapabilities,
   getBackendCapabilities,

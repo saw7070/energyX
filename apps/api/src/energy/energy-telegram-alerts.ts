@@ -10,9 +10,9 @@
  * - Demand at or above the site's warning level right now (the live peak demand alert) goes to the alerts chat, at most
  *   once a day for the warning and once for going over.
  *
- * Nothing here calls Tuya: it reads what the live check just stored. Nothing is tracked or sent without the server's
- * bot token (TELEGRAM_BOT_TOKEN) and a chat for the site. The daily meter alerts (meters quiet for 12 hours, from the
- * published readings) send their own messages (energy-meter-alerts.ts).
+ * Nothing here calls Tuya: it reads what the live check just stored. Nothing is tracked or sent without a bot token
+ * (saved in Admin → Telegram bot, or the server setting TELEGRAM_BOT_TOKEN) and a chat for the site. The daily meter
+ * alerts (meters quiet for 12 hours, from the published readings) send their own messages (energy-meter-alerts.ts).
  */
 import { EnergyIqTelegramStore, type MetadataStore } from "@datafoundry/metadata";
 
@@ -22,7 +22,7 @@ import { livePeakAlertEmail } from "./energy-alert-emails.js";
 import { readLiveSiteReadings } from "./energy-live-readings.js";
 import { readOnlineMeters } from "./energy-live-status.js";
 import { shortId } from "./energy-meter-alerts.js";
-import { createTelegramDelivery, type TelegramDelivery } from "./energy-telegram-delivery.js";
+import type { TelegramDelivery } from "./energy-telegram-delivery.js";
 import {
   backTelegramText,
   clusterByTime,
@@ -34,6 +34,7 @@ import {
   type QuietMeter,
   type TelegramMessage,
 } from "./energy-telegram-outbox.js";
+import { createPlatformTelegramDelivery } from "./energy-telegram-token.js";
 
 const log = logger.child({ component: "telegram-live-alert" });
 /** A meter reported offline that has neither come back nor stayed offline (no live status for it since) is let go after this long. */
@@ -137,7 +138,7 @@ export const createEnergyLiveTelegramAlerts = (input: {
   metadataStore: MetadataStore; env?: NodeJS.ProcessEnv; telegram?: TelegramDelivery; now?: () => Date;
 }): EnergyLiveTelegramAlerts => {
   const env = input.env ?? process.env;
-  const telegram = input.telegram ?? createTelegramDelivery(env);
+  const telegram = input.telegram ?? createPlatformTelegramDelivery(input.metadataStore, env);
   const now = input.now ?? (() => new Date());
   const publicBaseUrl = loadPasswordAuthConfig(env).publicBaseUrl;
   return {

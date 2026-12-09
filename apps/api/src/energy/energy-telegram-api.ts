@@ -6,13 +6,15 @@ import { loadPasswordAuthConfig } from "../auth/config.js";
 import type { ConfigApiContext, ConfigApiResponse } from "../routes/types.js";
 import { can, resolveEnergyPermissions } from "./energy-permissions.js";
 import { resolveEnergyProjectCapabilities } from "./energy-project-capabilities.js";
-import { createTelegramDelivery, TelegramSendError, type TelegramDelivery } from "./energy-telegram-delivery.js";
+import { TelegramSendError, type TelegramDelivery } from "./energy-telegram-delivery.js";
 import { openInEnergyX, sendFollowingUpgrade } from "./energy-telegram-outbox.js";
+import { createPlatformTelegramDelivery } from "./energy-telegram-token.js";
 
 /**
  * A site's Telegram alerts, on its "Budget & carbon" settings beside the alert emails:
- *   GET  projects/:id/telegram-alerts        whether the server can send (it has a bot token), and the site's alerts
- *                                            chat and operations chat (their IDs only for people who may change them)
+ *   GET  projects/:id/telegram-alerts        whether the server can send (it has a bot token: Admin → Telegram bot,
+ *                                            or the server setting), and the site's alerts chat and operations chat
+ *                                            (their IDs only for people who may change them)
  *   PUT  projects/:id/telegram-alerts        change them: { alertsChatId?, operationsChatId? }, empty or null clears one
  *   POST projects/:id/telegram-alerts/test   send a test message: { role: "alerts" | "operations", chatId? }, to the
  *                                            chat ID given (so it can be checked before saving) or the saved one
@@ -41,7 +43,7 @@ export const handleTelegramAlertsApi = async (
   if (!capabilities.readProjectInformation) throw new Error("ENERGYIQ_PROJECT_FORBIDDEN");
   const canEdit = can(resolveEnergyPermissions(metadataStore, user, context.workspaceId), "hours_rate", "write");
   const store = new EnergyIqTelegramStore(metadataStore.db);
-  const telegram = helpers.telegram ?? createTelegramDelivery();
+  const telegram = helpers.telegram ?? createPlatformTelegramDelivery(metadataStore);
   const body = method === "GET" ? {} : asRecord(await helpers.readJsonBody(request));
 
   if (test) {

@@ -8,7 +8,8 @@ import { sendPendingAlertEmails, type AlertEmail } from "./energy-alert-emails.j
 import { runMeterAlerts, type MeterAlertReadings } from "./energy-meter-alerts.js";
 import { evaluateSiteChecks, localDate, shiftDate, type OvernightFinding, type PeakDemandStatus, type PortfolioBudgetStatus } from "./energy-portfolio.js";
 import { readerForWorkspace, siteAlertRecipients } from "./energy-recipients.js";
-import { createTelegramDelivery, type TelegramDelivery } from "./energy-telegram-delivery.js";
+import type { TelegramDelivery } from "./energy-telegram-delivery.js";
+import { createPlatformTelegramDelivery } from "./energy-telegram-token.js";
 import { queueTelegramMessages, sendTelegramMessages, telegramText } from "./energy-telegram-outbox.js";
 
 /**
@@ -93,7 +94,7 @@ export const createEnergyTargetsMonitor = (input: {
   metadataStore: MetadataStore;
   env?: NodeJS.ProcessEnv;
   delivery?: MailDelivery;
-  /** Telegram, from TELEGRAM_BOT_TOKEN by default; tests pass their own. */
+  /** Telegram, with the token saved in Admin → Telegram bot or else TELEGRAM_BOT_TOKEN, looked up at each message; tests pass their own. */
   telegram?: TelegramDelivery;
   fallbackReaderUserId?: string;
   now?: () => Date;
@@ -103,7 +104,7 @@ export const createEnergyTargetsMonitor = (input: {
   const env = input.env ?? process.env;
   const now = input.now ?? (() => new Date());
   const delivery = input.delivery ?? createMailDelivery(env);
-  const telegram = input.telegram ?? createTelegramDelivery(env);
+  const telegram = input.telegram ?? createPlatformTelegramDelivery(input.metadataStore, env);
   const emailsOn = env.ENERGYIQ_TARGET_ALERT_EMAILS?.trim().toLowerCase() !== "false";
   const publicBaseUrl = loadPasswordAuthConfig(env).publicBaseUrl;
   const meterAlertsOn = env.ENERGYIQ_METER_ALERTS_ENABLED?.trim().toLowerCase() !== "false";

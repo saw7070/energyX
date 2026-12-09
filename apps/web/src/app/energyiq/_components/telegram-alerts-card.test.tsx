@@ -46,8 +46,9 @@ it("saves the two chat IDs, refuses one that is not a chat ID, and explains how 
   const { host, calls } = await render({ projectId: "sktc", enabled: false, canEdit: true, alertsChatSet: false, operationsChatSet: false });
   expect(host.textContent).toContain("Telegram alerts");
   expect(host.textContent).toContain("Not set up");
-  // The server has no bot token yet: say so, but let the chats be saved.
-  expect(host.textContent).toContain("Telegram is not switched on for this server yet");
+  // There is no bot token yet: say so and where an administrator adds it, but let the chats be saved.
+  expect(host.textContent).toContain("No Telegram bot is set up yet");
+  expect(host.textContent).toContain("Admin console → Telegram bot");
   expect(host.textContent).toContain("How to find a group's chat ID");
   expect(host.textContent).toContain("add the EnergyX bot to the group");
   expect((host.querySelector('button[type="submit"]') as HTMLButtonElement).disabled).toBe(true);
@@ -62,7 +63,7 @@ it("saves the two chat IDs, refuses one that is not a chat ID, and explains how 
   await act(async () => (host.querySelector("form") as HTMLFormElement).requestSubmit());
   expect(calls.filter((call) => call.method === "PUT")).toEqual([{ action: "", method: "PUT", body: { alertsChatId: "-1001234567890", operationsChatId: "-1009876543210" } }]);
   expect(host.textContent).toContain("Saved.");
-  expect(host.textContent).toContain("Waiting for the server");
+  expect(host.textContent).toContain("Waiting for the Telegram bot");
   expect((host.querySelector('input[aria-label="Alerts chat ID"]') as HTMLInputElement).value).toBe("-1001234567890");
 });
 

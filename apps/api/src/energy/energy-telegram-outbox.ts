@@ -7,10 +7,11 @@
  * - The operations chat gets meters and gateways that stop sending or go offline, and their return, so someone can go
  *   on site. Without one, the alerts chat gets those too.
  *
- * Nothing is written for a chat that is not set, and nothing is sent without the server's bot token
- * (TELEGRAM_BOT_TOKEN). Sending never throws: a message that fails waits for the next check (for up to a day, at most
- * eight tries), and Telegram being slow or unreachable stops only the rest of that site's messages until then. When
- * Telegram says a group was upgraded and has a new ID, the site's chat ID is changed to it and the message sent there.
+ * Nothing is written for a chat that is not set, and nothing is sent without a bot token (saved in Admin → Telegram
+ * bot, or the server setting TELEGRAM_BOT_TOKEN). Sending never throws: a message that fails waits for the next check
+ * (for up to a day, at most eight tries), and Telegram being slow or unreachable stops only the rest of that site's
+ * messages until then. When Telegram says a group was upgraded and has a new ID, the site's chat ID is changed to it
+ * and the message sent there.
  *
  * Messages are short: the alert's email subject (which names the site), its first paragraph, and the link to open it.
  */

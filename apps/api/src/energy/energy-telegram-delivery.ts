@@ -1,9 +1,12 @@
 import { environmentSubject } from "../deployment-environment.js";
 
 /**
- * Sends a message to a Telegram chat through the Bot API (sendMessage). The bot's token is a server setting,
- * TELEGRAM_BOT_TOKEN, set by whoever runs the server; without it nothing is sent and `enabled` is false. The token is
- * only ever put in the request address: it is never logged, stored, or put in an error.
+ * Sends a message to a Telegram chat through the Bot API (sendMessage). By default the bot's token is the server
+ * setting TELEGRAM_BOT_TOKEN; `options.token` reads it from elsewhere instead (energy-telegram-token.ts: the token a
+ * super admin saved in Admin → Telegram bot, else the server setting). The token is read again for every check of
+ * `enabled` and every message, so a token saved or removed takes effect without restarting anything. Without one
+ * nothing is sent and `enabled` is false. The token is only ever put in the request address: it is never logged,
+ * stored, or put in an error.
  *
  * Each request gives up after 10 seconds, so Telegram being slow or unreachable never holds up an alert check for
  * long. Failures come back as a TelegramSendError with a short reason the settings page can explain.
@@ -30,34 +33,39 @@ export class TelegramSendError extends Error {
 }
 
 export type TelegramDelivery = {
-  /** Whether the server has a bot token. */
-  enabled: boolean;
+  /** Whether there is a bot token right now (saved in Admin → Telegram bot, or the server setting). */
+  readonly enabled: boolean;
   send(chatId: string, text: string): Promise<void>;
 };
 
 type TelegramReply = { ok?: unknown; description?: unknown; error_code?: unknown; parameters?: { migrate_to_chat_id?: unknown } };
 
+export type TelegramOptions = { fetch?: typeof fetch; timeoutMs?: number };
+
 export const createTelegramDelivery = (
   env: Record<string, string | undefined> = process.env,
-  options: { fetch?: typeof fetch; timeoutMs?: number } = {},
+  options: TelegramOptions & {
+    /** Where the bot token comes from, read at every use; TELEGRAM_BOT_TOKEN by default. */
+    token?: () => string | undefined;
+  } = {},
 ): TelegramDelivery => {
-  const token = env.TELEGRAM_BOT_TOKEN?.trim();
-  if (!token) {
-    return {
-      enabled: false,
-      send: async () => {
-        throw new TelegramSendError("not-configured", "ENERGYIQ_TELEGRAM_NOT_CONFIGURED");
-      },
-    };
-  }
+  const readToken = options.token ?? (() => env.TELEGRAM_BOT_TOKEN);
+  const currentToken = (): string | undefined => {
+    try {
+      return readToken()?.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const fetchImpl = options.fetch ?? fetch;
   const timeoutMs = options.timeoutMs ?? TELEGRAM_TIMEOUT_MS;
-  /** Whatever Telegram says back, made safe to log: printable, short, and never the token. */
-  const clean = (value: unknown): string => (typeof value === "string" ? value : "")
-    .split(token).join("***").replace(/[^\x20-\x7e]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 120);
   return {
-    enabled: true,
+    get enabled() {
+      return currentToken() !== undefined;
+    },
     async send(chatId, text) {
+      const token = currentToken();
+      if (!token) throw new TelegramSendError("not-configured", "ENERGYIQ_TELEGRAM_NOT_CONFIGURED");
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       let status: number;
@@ -87,7 +95,7 @@ export const createTelegramDelivery = (
       } finally {
         clearTimeout(timer);
       }
-      const description = clean(reply.description);
+      const description = clean(reply.description, token);
       const lower = description.toLowerCase();
       const moved = reply.parameters?.migrate_to_chat_id;
       const newChatId = typeof moved === "number" || (typeof moved === "string" && /^-?\d{1,20}$/u.test(moved)) ? String(moved) : undefined;
@@ -106,5 +114,45 @@ export const createTelegramDelivery = (
     },
   };
 };
+
+export type TelegramBotCheck =
+  | { ok: true; username?: string }
+  | { ok: false; reason: Extract<TelegramFailureReason, "token-rejected" | "rate-limited" | "unreachable" | "failed"> };
+
+/**
+ * Asks Telegram which bot a token belongs to (the Bot API's getMe), to check a token before it is saved and to show
+ * the bot's @username. Never throws, and the answer never contains the token: only whether Telegram accepted it, the
+ * bot's username, or a short reason. Gives up after 10 seconds, like a message.
+ */
+export const checkTelegramBotToken = async (token: string, options: TelegramOptions = {}): Promise<TelegramBotCheck> => {
+  const fetchImpl = options.fetch ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? TELEGRAM_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(`${TELEGRAM_API_BASE}/bot${token.trim()}/getMe`, { method: "GET", signal: controller.signal });
+    let reply: { ok?: unknown; result?: { username?: unknown } };
+    try {
+      reply = (await response.json()) as typeof reply;
+    } catch {
+      reply = {};
+    }
+    if (response.ok && reply.ok === true) {
+      const username = reply.result?.username;
+      return typeof username === "string" && /^[A-Za-z0-9_]{1,64}$/u.test(username) ? { ok: true, username } : { ok: true };
+    }
+    // Telegram answers 401 for a token it does not know and 404 for one it cannot read.
+    if (response.status === 401 || response.status === 404) return { ok: false, reason: "token-rejected" };
+    if (response.status === 429) return { ok: false, reason: "rate-limited" };
+    return { ok: false, reason: "failed" };
+  } catch {
+    return { ok: false, reason: "unreachable" };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** Whatever Telegram says back, made safe to log: printable, short, and never the token. */
+const clean = (value: unknown, token: string): string => (typeof value === "string" ? value : "")
+  .split(token).join("***").replace(/[^\x20-\x7e]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 120);
 
 const clip = (text: string): string => (text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT - 1)}…` : text);
