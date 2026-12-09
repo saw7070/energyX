@@ -35,19 +35,41 @@ describe("DecisionSummary", () => {
     expect(markup).toContain("Peak hours cost RM40: 40% of the bill for 30% of the electricity.");
   });
 
+  it("warns at the top when readings are missing, with the way to the devices, and says nothing when they arrived", () => {
+    const render = (coverage: number) => {
+      const gappy = { ...project, coverage };
+      return renderToStaticMarkup(<DecisionSummary data={{ ...data, current: { ...data.current, project: gappy } }} days={scopeDays(gappy, data.holidays)} anomalies={[]} floor={null} rate={0.3} />).replace(/<!-- -->/g, "");
+    };
+    const missing = render(80);
+    expect(missing).toContain("20% of readings are missing, so totals may be slightly low.");
+    expect(missing).toContain('href="/energyiq/project-configuration?projectId=office&amp;tab=devices"');
+    expect(missing).toContain(">Check which devices are missing</a>");
+    expect(render(99.9)).not.toContain("readings are missing");
+  });
+
   it("tells the story in money: what was spent, how much while closed, what stays on and what to switch off", () => {
     const markup = renderToStaticMarkup(<DecisionSummary data={data} days={scopeDays(project, data.holidays)} anomalies={[]} floor={null} rate={0.3} />).replace(/<!-- -->/g, "");
     // 5 × 9 open hours at 6 kWh; every other hour at 2 kWh.
     const closedKwh = usage - 5 * 9 * 6;
-    expect(markup).toContain(`Office spent <span class="font-semibold text-slate-900">S$${Math.round(usage * 0.3)}</span>`);
-    expect(markup).toContain(`S$${Math.round(closedKwh * 0.3)} (${Math.round(closedKwh / usage * 100)}%)`);
+    // What was spent and how much of it after hours are the first two tiles; no sentence above them says it again.
+    expect(markup).toContain(`>S$${Math.round(usage * 0.3)}</p>`);
+    expect(markup).toContain(`>S$${Math.round(closedKwh * 0.3)}</p>`);
+    expect(markup).toContain(`${Math.round(closedKwh / usage * 100)}% of the bill · evenings, nights, weekends and public holidays</p>`);
+    expect(markup).not.toContain("Office spent");
+    // The first action is named at the top; what it is worth is in the savings plan.
+    expect(markup).toContain('Start here: <span class="font-medium text-slate-900">Switch off Lobby TV after working hours</span>.');
     expect(markup).toContain("Switch off Lobby TV after working hours");
     // 123 of 168 hours a week are closed: 123 / 168 × 8,760 = 6,414 hours a year; 1 kW × 6,414 h × SGD 0.30 = SGD 1,924.
     expect(markup).toContain("power after working hours × 6,414 such hours a year × SGD 0.30/kWh");
     expect(markup).toContain("Up to S$1,924");
     expect(markup).toContain("Checks — not counted in the total");
     expect(markup).toContain("Operating hours are <span class=\"font-medium text-slate-900\">09:00–18:00</span>");
-    expect(markup).toContain("Health check");
+    // No health check restates the steps: the load that never switches off is given once, under what stays on, and
+    // the share used after hours is judged on its own step.
+    expect(markup).not.toContain("Health check");
+    expect(markup).toContain("The load that never switches off is 2 kW (about 48 kWh a day). It costs about S$5,256 a year on its own.");
+    expect(markup.split("never switches off is").length - 1).toBe(1);
+    expect(markup).toContain('title="Share used after working hours: Watch from 35%, Act from 50%."');
     // The hour-by-hour chart offers weekday and weekend averages and any single day.
     expect(markup).toContain(">Single day</button>");
     // Type names carry a plain-language explanation for non-technical readers.
@@ -67,12 +89,13 @@ describe("DecisionSummary", () => {
     const lightsData: AnalysisData = { ...data, projectName: "Estate", current: { project: estate, spaces: [] }, holidays: new Map([["2026-08-10", "National Day observed"]]), openingHours: nights, hoursMeaning: "lights_on" };
     const markup = renderToStaticMarkup(<DecisionSummary data={lightsData} days={scopeDays(estate, lightsData.holidays)} anomalies={[]} floor={null} rate={0.3} />).replace(/<!-- -->/g, "");
     // 1 of 253 kWh a day is daytime use: a calm headline.
-    expect(markup).toContain("No lights were left on in the daytime: only");
+    expect(markup).toContain("% of the bill · no lights were left on in the daytime</p>");
     expect(markup).not.toContain("after working hours");
     expect(markup).toContain("Lights-on hours are <span class=\"font-medium text-slate-900\">19:00 → 07:00 next day</span>");
     expect(markup).toContain("In the daytime");
     expect(markup).toContain("What stays on in the daytime");
-    expect(markup).toContain("Almost all the energy is used at night, when the lights should be on. No lights are being left on in the daytime.");
+    expect(markup).toContain('title="Share used in the daytime: Watch from 10%, Act from 25%."');
+    expect(markup).toContain(">Good<");
     expect(markup).not.toContain("Public holidays");
     expect(markup).not.toContain("Weekends");
   });
@@ -96,7 +119,8 @@ describe("DecisionSummary", () => {
     // Only the corridor's three early hours are daytime use (63 of 483 kWh); the emergency lights' are left out.
     const pct = Math.round(9 * 7 / kwh * 100);
     expect(pct).toBe(13);
-    expect(markup).toContain(`S$${Math.round(9 * 7 * 0.3)} (${pct}%)</span> of it was used in the daytime, when the lights should be off.`);
+    expect(markup).toContain(`>S$${Math.round(9 * 7 * 0.3)}</p>`);
+    expect(markup).toContain(`${pct}% of the bill · when the lights should be off</p>`);
     expect(markup).toContain("<li>Corridor lights: on 4–7 pm on 7 days, 63 kWh</li>");
     expect(markup).toContain("Always on by design, so left out of daytime use: Emergency lights.");
     expect(markup).toContain(">Always on by design</span>");
@@ -104,7 +128,8 @@ describe("DecisionSummary", () => {
     // Step 3 gives the same 13%; its bar splits every hour by the clock (30% with the emergency lights), and says so.
     expect(markup).toContain("13% of the energy is used outside them, in the daytime. The bar below counts every hour outside them (30%), including lights that are always on by design and the 20 minutes allowed at each end.");
     // The level that never switches off, with what it adds up to in a day (1.6 kW all day is about 38.4 kWh).
-    expect(markup).toContain("never below 1.6 kW (about 38.4 kWh a day)");
+    // Its cost leaves out the emergency lights, which are meant to run all day, and says so.
+    expect(markup).toContain("The load that never switches off is 1.6 kW (about 38.4 kWh a day). Leaving out the meters always on by design, it costs about");
     // Steady use in the daytime table also reads as kWh a day: 3 kW for three daytime hours is about 9 kWh.
     expect(markup).toContain("0.75 kW <span class=\"text-slate-500\">· about 9 kWh a day</span>");
 
@@ -113,8 +138,9 @@ describe("DecisionSummary", () => {
     const atNight = series("corridor", (_date, hour) => night(hour) ? 3 : 0);
     const calm = { ...lightsData, current: { project: { ...estate, meters: [{ ...meters[0]!, series: atNight }, meters[1]!], total: series("__scope__", (_date, hour) => (night(hour) ? 3 : 0) + 1) }, spaces: [] } };
     const render = (input: AnalysisData) => renderToStaticMarkup(<DecisionSummary data={input} days={scopeDays(input.current.project, input.holidays)} anomalies={[]} floor={null} rate={0.3} />);
-    expect(render(calm)).not.toContain("The load that never switches off costs");
-    expect(render({ ...calm, alwaysOnByDesign: [] })).toContain("The load that never switches off costs about S$2,628 a year on its own.");
+    expect(render(calm)).toContain("The load that never switches off is 1 kW (about 24 kWh a day).");
+    expect(render(calm)).not.toContain("costs about");
+    expect(render({ ...calm, alwaysOnByDesign: [] })).toContain("The load that never switches off is 1 kW (about 24 kWh a day). It costs about S$2,628 a year on its own.");
   });
 
   it("never offers a light that came on and went off on time as a daytime saving", () => {

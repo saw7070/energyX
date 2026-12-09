@@ -77,7 +77,7 @@ async function render(input: AnalysisData = data) {
 }
 /** How many charts or tables carry this title (the "How this is calculated" titles, or a plain heading). */
 const titled = (host: HTMLElement, title: string) => [...host.querySelectorAll('button[title="How this is calculated"], h3')].filter(item => item.textContent === title && !item.querySelector('button[title="How this is calculated"]')).length;
-const STEPS = ["story-money", "story-on", "story-when", "story-days", "story-plan", "story-health", "story-ahead"];
+const STEPS = ["story-money", "story-on", "story-when", "story-days", "story-plan", "story-ahead"];
 
 describe("Analysis as one flowing page", () => {
   it("has no separate detailed analysis: each step's figures sit under it, closed until asked for", async () => {
@@ -112,18 +112,23 @@ describe("Analysis as one flowing page", () => {
     await page.unmount();
   });
 
-  it("keeps every chart, table and figure the detailed analysis had, each shown once", async () => {
+  it("keeps every chart and table the detailed analysis had, each shown once, and repeats no figure a step already gives", async () => {
     const page = await render();
     await page.click(page.button("Show all figures"));
     expect(page.button("Hide all figures")).toBeTruthy();
     const inStep = (id: string, title: string) => [...page.host.querySelectorAll(`#${id}-figures :is(button[title="How this is calculated"], h3)`)].some(item => item.textContent === title);
-    // Step 1: totals and cost, the daily split, the split by type, the flow from site to spaces, the biggest circuits.
+    // Step 1: these dates against the ones before, the daily split, the split by type, the flow from site to spaces,
+    // the biggest circuits.
     for (const title of ["Key Highlights", "Daily use breakdown", "Share of the energy", "Top 10 circuits"]) expect(inStep("story-money", title), title).toBe(true);
     expect(inStep("story-money", "Energy flow: site → spaces → uses")).toBe(true);
-    for (const card of ["Total use", "Daily Average", "Busiest hour", "Estimated Cost"]) expect(page.host.querySelector("#story-money-figures")!.textContent).toContain(card);
+    for (const card of ["Total use", "Busiest hour", "Estimated Cost"]) expect(page.host.querySelector("#story-money-figures")!.textContent).toContain(card);
+    // The average day is the page's heading: no card under step 1 gives it again.
+    expect(page.host.querySelector("#story-money-figures")!.textContent).not.toContain("Daily Average");
     expect([...page.host.querySelectorAll("#story-money-figures table th")].map(cell => cell.textContent)).toContain("vs top 10 average");
-    // Step 3: each kind of day hour by hour, by location, and use in and out of hours.
-    for (const title of ["A typical day, hour by hour", "Hour-by-hour use by location", "Daily use at a glance"]) expect(inStep("story-when", title), title).toBe(true);
+    // Step 3: each kind of day hour by hour, and by location. Use in and out of hours is the step's own bar, each
+    // area's total is step 1's and the overnight level is step 2's, so no "at a glance" block lists them again.
+    for (const title of ["A typical day, hour by hour", "Hour-by-hour use by location"]) expect(inStep("story-when", title), title).toBe(true);
+    expect(page.text()).not.toContain("Daily use at a glance");
     // Step 4: every day against a usual day, the unusual days, and the busiest day the old written summary named.
     for (const title of ["Daily Total Trend", "Unusual days"]) expect(inStep("story-days", title), title).toBe(true);
     // No day stood out here: step 4 says so once, and the chart's day-by-day list stays away rather than say it again.
@@ -137,8 +142,8 @@ describe("Analysis as one flowing page", () => {
     expect(about.querySelector("a[href*='/energyiq/reports?']")?.textContent).toBe("Generate Full Report");
 
     // Nothing appears twice.
-    for (const title of ["Key Highlights", "Daily use breakdown", "Share of the energy", "Energy flow: site → spaces → uses", "Top 10 circuits", "A typical day, hour by hour", "Hour-by-hour use by location", "Daily use at a glance", "Daily Total Trend", "Unusual days"]) expect(titled(page.host, title), title).toBe(1);
-    // The averages per kind of day are in Daily patterns once, not again in "Daily use at a glance".
+    for (const title of ["Key Highlights", "Daily use breakdown", "Share of the energy", "Energy flow: site → spaces → uses", "Top 10 circuits", "A typical day, hour by hour", "Hour-by-hour use by location", "Daily Total Trend", "Unusual days"]) expect(titled(page.host, title), title).toBe(1);
+    // The averages per kind of day are in Daily patterns once.
     expect(page.text().match(/Weekday average/g)?.length).toBe(2); // Daily patterns' tile and step 3's chart button
     expect(page.text()).not.toContain("Weekday daily average");
     // The flow chart keeps its takeaway: here it names a space and a share step 1 does not give.
@@ -152,22 +157,31 @@ describe("Analysis as one flowing page", () => {
     await page.unmount();
   });
 
-  it("keeps the week of the best night-time level that the old written summary gave", async () => {
+  it("gives the load that never switches off once, under what stays on, against the best level the site has held", async () => {
     // Two weeks of readings give a best week to compare with.
     const page = await render(ESTATE);
+    const line = page.host.querySelector<HTMLElement>("#story-on [data-always-on]")!;
+    expect(line.textContent).toMatch(/^The load that never switches off is [\d.]+ kW \(about [\d.]+ kWh a day\)\./);
+    expect(line.textContent).toMatch(/lowest daytime level this site has held|The site held [\d.]+ kW in the daytime for a week ending \d{1,2} Nov/);
+    // It is judged there, good, worth watching or needing action, with the levels it is judged by.
+    expect(line.querySelector("[title='Compared with the lowest level held: Watch from 10% above it, Act from 25%.']")?.textContent).toMatch(/^(Good|Watch|Act)/);
+    // Nowhere else: not in the summary's tiles, and not in a list of checks or among step 3's figures.
+    expect(page.text().match(/never switches off is/g)).toHaveLength(1);
+    expect(page.host.querySelector("#story-title")!.closest("section")!.textContent).not.toMatch(/never below|never switches off/);
+    expect(page.host.querySelector("#story-health")).toBeNull();
     await page.click(page.host.querySelector("button[aria-controls='story-when-figures']"));
-    expect(page.host.querySelector("#story-when-figures")!.textContent).toMatch(/Night-time use: this week vs your best week[\d.]+ kW vs [\d.]+ kW \(week to \d{1,2} Nov\)/);
+    expect(page.host.querySelector("#story-when-figures")!.textContent).not.toMatch(/Night-time use: this week vs your best week/);
     await page.unmount();
   });
 
-  it("keeps the facts the old written summary gave: biggest location against the next, the flow's takeaway once, and unusual days by kind", async () => {
+  it("says which location is biggest once, in step 1, and keeps the flow's takeaway and unusual days by kind", async () => {
     const page = await render(twoLevels);
     await page.click(page.button("Show all figures"));
     const money = page.host.querySelector<HTMLElement>("#story-money")!;
-    // Level 1 used 360 of 600 kWh, 1.5 times Level 2's 240.
-    expect(money.querySelector("#story-money-figures")!.textContent).toContain("Biggest location: Level 1, 360 kWh (60% of total), about 1.5 times Level 2 (240 kWh).");
-    // Step 1 already says Level 1 accounts for 60%; the flow chart says only what it adds, the type's share.
+    // Level 1 used 360 of 600 kWh. Step 1 says it accounts for 60% and its bars show both levels; the figures under it
+    // do not name the biggest location again, and the flow chart says only what it adds, the type's share.
     expect(money.textContent).toContain("Level 1 accounts for 60% of the bill");
+    expect(money.textContent).not.toContain("Biggest location");
     expect(money.textContent).not.toContain("Level 1 uses 60% of the site's electricity.");
     expect(money.textContent).toContain("Across the site, Power Load is the biggest use (100%).");
     // The unusual-day line gives every kind of day at the chosen location, whichever kind the chart shows.
@@ -194,20 +208,19 @@ describe("Analysis as one flowing page", () => {
 
   it("does not compare with an earlier period that had too few readings, and says why instead of raising an alarm", async () => {
     const page = await render({ ...data, previous: null, previousTooFew: { coverage: 6.7 } });
-    const health = page.host.querySelector<HTMLElement>("#story-health")!;
-    const row = [...health.querySelectorAll("li")].find(item => item.textContent?.includes("Change vs previous"))!;
-    expect(row.textContent).toContain("Not yet");
-    expect(row.textContent).toContain("Only 7% of the readings came in during the previous 7 days");
-    expect(row.textContent).not.toMatch(/rising|falling|steady/i);
-    expect(page.host.textContent).toContain("too few earlier readings to compare");
+    // The first tile says there is nothing to compare with; the figures under step 1, which compare the two periods, say why.
+    expect(page.host.querySelector("#story-title")!.closest("section")!.textContent).toContain("too few earlier readings to compare");
     expect(page.host.textContent).not.toMatch(/% vs previous/);
+    expect(page.host.textContent).not.toMatch(/Use is (rising|falling|steady)/i);
+    await page.click(page.host.querySelector("button[aria-controls='story-money-figures']"));
+    expect(page.host.querySelector("#story-money-figures")!.textContent).toContain("The previous period had too few readings to compare with (7% came in).");
     await page.unmount();
   });
 });
 
 describe("links into the Analysis page", () => {
   it("lands every Overview link and every 'On this page' button on a section that is there", async () => {
-    // The Overview's headline opens step 2 or the short version; the forecast line opens step 7.
+    // The Overview's headline opens step 2 or the short version; the forecast line opens the forecast, the last step.
     const fromOverview = [
       analysisHref("office", null, "About S$655 of the monthly bill pays for equipment that stays on around the clock."),
       analysisHref("office", null, "Energy use rose 12% this month."),
@@ -223,7 +236,7 @@ describe("links into the Analysis page", () => {
     Element.prototype.scrollIntoView ??= function scrollIntoView() { /* not in this test DOM */ };
     vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) { scrolled.push(this.id); });
     const nav = [...page.host.querySelectorAll<HTMLButtonElement>("nav button")];
-    expect(nav.map(item => item.textContent)).toEqual(["1 · Where the money goes", "2 · What stays on", "3 · When it is used", "4 · Days that stood out", "5 · Savings plan", "6 · Health check", "7 · Next month's forecast", "About these figures"]);
+    expect(nav.map(item => item.textContent)).toEqual(["1 · Where the money goes", "2 · What stays on", "3 · When it is used", "4 · Days that stood out", "5 · Savings plan", "6 · Next month's forecast", "About these figures"]);
     for (const item of nav) await page.click(item);
     expect(scrolled).toEqual([...STEPS, "story-about"]);
     // The show-all control is not one of the page's places.

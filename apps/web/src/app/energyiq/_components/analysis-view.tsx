@@ -7,7 +7,7 @@ import {
 } from "recharts";
 import {
   ANOMALY_THRESHOLD_PCT, CATEGORY_COLORS, CATEGORY_ORDER, average, dateWithDay,
-  findAnomalies, hourlyProfile, meterHeatmap, openingLabel, overnightFloor, percentChange, quietHours, scopeDays, shortDate, topHours, weekdayShort, weekdayWindows,
+  findAnomalies, hourlyProfile, meterHeatmap, overnightFloor, percentChange, quietHours, scopeDays, shortDate, topHours, weekdayShort,
   type AnalysisCategory, type AnalysisDay, type AnalysisDayType, type PeakHour,
 } from "./analysis-model";
 import { forHoursMeaning } from "@datafoundry/site-report";
@@ -94,11 +94,10 @@ function derive(data: AnalysisData) {
   const rate = project.cost && project.usageKwh ? project.cost.amount / project.usageKwh : null;
   const complete = days.filter(day => day.complete);
   const avgOf = (type: AnalysisDayType) => average(complete.filter(day => day.dayType === type).map(day => day.totalKwh));
-  const windows = weekdayWindows(project, days, data.openingHours, data.hoursMeaning);
   // The lowest quiet-hours level already held: overnight, or the daytime for a lights-on site.
   const floor = overnightFloor(data.history ?? project, quietHours(data.openingHours, data.hoursMeaning));
   const anomalies = findAnomalies(days, baselines);
-  return { days, previousDays, calibration, baselines, anomalies, spaces, rate, avgOf, windows, floor, complete };
+  return { days, previousDays, calibration, baselines, anomalies, spaces, rate, avgOf, floor, complete };
 }
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -214,11 +213,11 @@ function AnalysisBody({ data, derived, loading }: { data: AnalysisData; derived:
   const t = useMessages(viewMessages);
   const flow = useMessages(energyFlowMessages);
   const figures: StoryFigures = {
-    // 1 · Where the money goes: the totals and cost, the split by day, by type or group and by space, and the biggest circuits.
+    // 1 · Where the money goes: these dates against the ones before, the split by day, by type or group and by space,
+    // and the biggest circuits. What the step and the summary above it already say is not repeated here.
     "story-money": {
       contents: [t("kh.title"), t("cb.title"), t("ed.title"), flow("title"), t("cr.title")],
       content: (_where, said) => <>
-        <TopLocation data={data} />
         <KeyHighlights data={data} derived={derived} />
         <ConsumptionBreakdown data={data} derived={derived} />
         <EnergyDistribution data={data} derived={derived} />
@@ -226,13 +225,11 @@ function AnalysisBody({ data, derived, loading }: { data: AnalysisData; derived:
         <CircuitRanking data={data} />
       </>,
     },
-    // 3 · When it is used: each kind of day hour by hour, by type of use and by location, and use in and out of hours.
+    // 3 · When it is used: each kind of day hour by hour, by type of use and by location. Use in and out of hours is
+    // the step's own bar, each area's total is step 1's, and the overnight level is step 2's.
     "story-when": {
-      contents: [t("dp.title"), ...(derived.spaces.length ? [t("lp.title")] : []), t("hs.title")],
-      content: () => <>
-        <DayProfiles data={data} derived={derived} />
-        <HealthSummary data={data} derived={derived} />
-      </>,
+      contents: [t("dp.title"), ...(derived.spaces.length ? [t("lp.title")] : [])],
+      content: () => <DayProfiles data={data} derived={derived} />,
     },
     // 4 · Days that stood out: every day against a usual day, and the days that were unusually high.
     "story-days": {
@@ -269,18 +266,6 @@ function AboutFigures({ data }: { data: AnalysisData }) {
       <Link href={`/energyiq/reports?${new URLSearchParams({ projectId: data.projectId, sessionId: "new" })}`} className="shrink-0 rounded-md bg-blue-600 px-3 py-1.5 text-xs text-white hover:bg-blue-500">{t("report.generate")}</Link>
     </div>
   </>;
-}
-
-/** The location that used the most, its share of the site, and how many times the next one it used. */
-function TopLocation({ data }: { data: AnalysisData }) {
-  const t = useMessages(viewMessages);
-  const project = data.current.project;
-  const [top, second] = [...data.current.spaces].sort((a, b) => (b.usageKwh ?? 0) - (a.usageKwh ?? 0));
-  if (!top) return null;
-  const pct = project.usageKwh ? num((top.usageKwh ?? 0) / project.usageKwh * 100) : "—";
-  return <p className={`${SUB} px-3 py-2 text-sm text-slate-700`}>{second?.usageKwh
-    ? t("top.spaceVs", { name: top.name, kwh: kwh(top.usageKwh), pct, ratio: num((top.usageKwh ?? 0) / second.usageKwh, 2), second: second.name, secondKwh: kwh(second.usageKwh) })
-    : t("top.space", { name: top.name, kwh: kwh(top.usageKwh), pct })}</p>;
 }
 
 /** The busiest complete day of the whole site, and what each location used that day. */
@@ -420,26 +405,23 @@ function DailyTotalTrend({ data, derived, inStep = false }: { data: AnalysisData
 }
 
 // ---------- Executive summary ----------
-type CardId = "total" | "average" | "cost";
+type CardId = "total" | "cost";
 function KeyHighlights({ data, derived }: { data: AnalysisData; derived: Derived }) {
   const [open, setOpen] = useState<CardId | "peak" | null>(null);
   const { locale } = useEnergyIqLocale();
   const t = useMessages(viewMessages);
   const project = data.current.project, previous = data.previous?.project ?? null;
-  const dailyAvg = average(derived.complete.map(day => day.totalKwh));
-  const previousAvg = average(derived.previousDays.filter(day => day.complete).map(day => day.totalKwh));
   const peaks = topHours(project, 5);
   const previousLabel = previous ? `${dateWithDay(previous.dates[0]!, locale)} – ${dateWithDay(previous.dates.at(-1)!, locale)}` : "";
   const cards: Array<{ id: CardId | "peak"; icon: EnergyIconName; title: string; value: string; change: number | null; detail: string; link: string }> = [
     { id: "total", icon: "bolt", title: t("kh.total"), value: kwh(project.usageKwh), change: percentChange(project.usageKwh, previous?.usageKwh), detail: previous ? t("kh.vsPrevious", { label: previousLabel, value: kwh(previous.usageKwh) }) : data.previousTooFew ? t("kh.previousTooFew", { pct: num(data.previousTooFew.coverage, 0) }) : t("kh.noPrevious"), link: t("kh.viewBreakdown") },
-    { id: "average", icon: "calendar", title: t("kh.average"), value: dailyAvg == null ? "—" : t("unit.perDay", { value: num(dailyAvg) }), change: percentChange(dailyAvg, previousAvg), detail: previousAvg == null ? t("kh.completeOnly", { count: derived.complete.length, total: project.dates.length }) : t("kh.previousAverage", { value: t("unit.perDay", { value: num(previousAvg) }) }), link: t("kh.viewBreakdown") },
     { id: "peak", icon: "analysis", title: t("kh.peak"), value: peaks[0] ? `${num(peaks[0].kwh)} kWh` : "—", change: null, detail: peaks[0] ? `${dateWithDay(peaks[0].date, locale)} · ${hh(peaks[0].hour)}–${hh(peaks[0].hour + 1)}` : t("kh.noHour"), link: t("kh.viewPeaks") },
     { id: "cost", icon: "document", title: t("kh.cost"), value: project.cost ? money(project.cost.amount, project.cost.currency) : "—", change: percentChange(project.cost?.amount, previous?.cost?.amount), detail: project.cost ? t("kh.tariff", { note: tariffNote(project.cost, locale) }) + (previous?.cost ? t("kh.previousCost", { value: money(previous.cost.amount, previous.cost.currency) }) : "") : t("kh.noRate"), link: t("kh.viewBreakdown") },
   ];
   return <div>
     <h3 className="mb-3"><Title guide={{ summary: t("exec.summary"), dataAcquisition: [t("exec.data1"), t("exec.data2")], chartGeneration: [t("exec.chart1"), t("exec.chart2")] }}>{t("kh.title")}</Title></h3>
     <p className="mb-3 text-sm text-slate-600">{previous ? t("kh.intro", { label: previousLabel }) : data.previousTooFew ? t("kh.introTooFew", { pct: num(data.previousTooFew.coverage, 0) }) : t("kh.introNone")}</p>
-    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">{cards.map(card => <button key={card.id} type="button" onClick={() => setOpen(card.id)} className={`${PANEL} cursor-pointer p-4 text-left transition hover:border-blue-300 hover:bg-slate-50`}>
+    <div className="grid gap-4 md:grid-cols-3">{cards.map(card => <button key={card.id} type="button" onClick={() => setOpen(card.id)} className={`${PANEL} cursor-pointer p-4 text-left transition hover:border-blue-300 hover:bg-slate-50`}>
       <div className="mb-2 flex items-center justify-between">
         <span className="rounded-lg bg-blue-50 p-2 text-blue-700"><EnergyIcon name={card.icon} className="h-4 w-4" /></span>
         {card.id !== "peak" && <TrendBadge change={card.change} label={previousLabel} />}
@@ -458,16 +440,15 @@ function BreakdownModal({ data, derived, card, kind, previousLabel, onClose }: {
   const [expanded, setExpanded] = useState<Set<string>>(new Set(data.current.spaces.map(space => space.id)));
   const [circuits, setCircuits] = useState<Set<string>>(new Set());
   const t = useMessages(viewMessages);
-  const days = data.current.project.dates.length, previousDays = data.previous?.project.dates.length ?? 1;
   const currency = data.current.project.cost?.currency ?? "";
-  // Same unit as the card: kWh, kWh per day, or money at the period's average rate.
-  const show = (amount: number | null, dayCount: number) => amount == null ? "—" : kind === "average" ? t("unit.perDay", { value: num(amount / dayCount) }) : kind === "cost" && derived.rate != null ? money(amount * derived.rate, currency) : kwh(amount);
+  // Same unit as the card: kWh, or money at the period's average rate.
+  const show = (amount: number | null) => amount == null ? "—" : kind === "cost" && derived.rate != null ? money(amount * derived.rate, currency) : kwh(amount);
   const flip = (set: Set<string>, id: string) => { const next = new Set(set); if (next.has(id)) next.delete(id); else next.add(id); return next; };
   const meterRow = (meter: ScopeMeter, previous: ScopeData | null, muted = false) => {
     const now = seriesKwh(meter.series), before = previous ? seriesKwh(previous.meters.find(item => item.id === meter.id)?.series) : null;
     return <li key={meter.id} className={`flex items-center justify-between gap-3 text-xs ${muted ? "text-slate-500" : "text-slate-800"}`}>
       <span className="flex min-w-0 items-center gap-2"><span className="inline-block h-2 w-2 shrink-0 rounded-sm" style={{ background: meter.category === "overall" ? "#8B95A5" : CATEGORY_COLORS[meter.category] }} /><span className="truncate" title={meter.fullName ?? meter.name}>{meter.name}</span></span>
-      <span className="shrink-0">{show(now, days)}<InlineChange change={percentChange(now, before || null)} /></span>
+      <span className="shrink-0">{show(now)}<InlineChange change={percentChange(now, before || null)} /></span>
     </li>;
   };
   return <Overlay label={t("bd.label", { title: card.title })} onClose={onClose} className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-slate-200 bg-slate-50">
@@ -488,7 +469,7 @@ function BreakdownModal({ data, derived, card, kind, previousLabel, onClose }: {
         return <div key={scope.id} className="rounded-lg border border-slate-200 bg-slate-50">
           <button type="button" aria-expanded={open} onClick={() => setExpanded(flip(expanded, scope.id))} className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left">
             <span className="inline-flex items-center gap-2 text-sm font-medium text-slate-900"><EnergyIcon name="chevron" className={`h-4 w-4 text-slate-500 ${open ? "rotate-90" : ""}`} />{scope.name}</span>
-            <span className="text-sm text-slate-800">{show(scope.usageKwh, days)}<InlineChange change={percentChange(kind === "average" && scope.usageKwh != null ? scope.usageKwh / days : scope.usageKwh, kind === "average" && previous?.usageKwh != null ? previous.usageKwh / previousDays : previous?.usageKwh)} /></span>
+            <span className="text-sm text-slate-800">{show(scope.usageKwh)}<InlineChange change={percentChange(scope.usageKwh, previous?.usageKwh)} /></span>
           </button>
           {open && <div className="border-t border-slate-200 px-4 py-3">
             {aggregates.length > 0 && <><p className="mb-2 text-xs font-medium uppercase tracking-wide text-slate-500">{t("bd.aggregate")}</p><ul className="space-y-2">{aggregates.map(meter => meterRow(meter, previous))}</ul></>}
@@ -503,7 +484,7 @@ function BreakdownModal({ data, derived, card, kind, previousLabel, onClose }: {
         const now = data.current.project.typeTotals[category] ?? null, before = data.previous?.project.typeTotals[category] ?? null;
         return <div key={category} className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
           <span className="inline-flex items-center gap-2 font-medium text-slate-900"><span className="inline-block h-2.5 w-2.5 rounded-sm" style={{ background: CATEGORY_COLORS[category] }} /><TypeHint category={category} examples={examplesFor(data, category)} place={data.projectName} /></span>
-          <span className="text-slate-800">{show(now, days)}<InlineChange change={percentChange(now, before)} /></span>
+          <span className="text-slate-800">{show(now)}<InlineChange change={percentChange(now, before)} /></span>
         </div>;
       })}</div>
       <p className="mt-4 text-sm text-slate-600">{derived.spaces.length ? t("bd.spaceNote") : t("bd.typeNote")}{previousLabel ? t("bd.comparePrevious", { label: previousLabel }) : ""}{kind === "cost" && derived.rate != null ? t("bd.rate", { rate: derived.rate.toFixed(4), currency }) : ""}</p>
@@ -877,24 +858,6 @@ function LevelPattern({ derived }: { derived: Derived }) {
 }
 
 // ---------- Behaviour, circuits ----------
-/** Use in and out of operating hours, each location's total and night-time use. The averages per kind of day are in Daily patterns, beside it. */
-function HealthSummary({ data, derived }: { data: AnalysisData; derived: Derived }) {
-  const t = useMessages(viewMessages);
-  const lt = forHoursMeaning(t, viewMessages, data.hoursMeaning);
-  const { locale } = useEnergyIqLocale();
-  const w = derived.windows;
-  const items: Array<[string, string]> = [
-    [lt("hs.openHours", { hours: openingLabel(data.openingHours, locale, data.hoursMeaning) }), `${kwh(w.open)}${w.openShare == null ? "" : ` (${num(w.openShare * 100)}%)`}`],
-    [t("hs.afterHours"), `${kwh(w.night)}${w.nightShare == null ? "" : ` (${num(w.nightShare * 100)}%)`}`],
-    ...data.current.spaces.map(space => [t("hs.spaceTotal", { name: space.name }), kwh(space.usageKwh)] as [string, string]),
-    ...(derived.floor ? [[t("hs.overnight"), t("hs.overnightValue", { now: num(derived.floor.latestKw, 2), best: num(derived.floor.bestKw, 2), date: shortDate(derived.floor.bestTo, locale) })] as [string, string]] : []),
-  ];
-  return <section className={`${PANEL} p-4`}>
-    <Title className="mb-3 text-sm font-semibold text-slate-900" guide={{ summary: t("hs.summary"), dataAcquisition: [t("hs.data1"), t("hs.data2")], chartGeneration: [t("hs.chart1")] }}>{t("hs.title")}</Title>
-    <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{items.map(([label, value]) => <div key={label} className="rounded-md border border-slate-200 bg-white p-3"><p className="text-sm text-slate-600">{label}</p><p className="mt-1 text-sm font-semibold text-slate-900">{value}</p></div>)}</div>
-  </section>;
-}
-
 function CircuitRanking({ data }: { data: AnalysisData }) {
   const t = useMessages(viewMessages);
   const top = data.circuits.slice(0, 10);
