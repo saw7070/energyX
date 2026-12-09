@@ -1,4 +1,4 @@
-import type { MetadataStore } from "@datafoundry/metadata";
+import { normalizeProjectRegion, type EnergyIqProjectRegion, type MetadataStore } from "@datafoundry/metadata";
 import { purgeEnergyFactProject, resolveEnergyFactStorePath } from "@datafoundry/data-gateway";
 import type { DatabaseSync } from "node:sqlite";
 
@@ -60,6 +60,29 @@ export const renameEnergyProject = (input: {
   const result = { projectId: project.id, workspaceId: project.workspace_id, previousName: project.name, name };
   if (name === project.name) return { ...result, changed: false };
   input.metadataStore.energyIq.projectSetup.renameProject({ project_id: project.id, name, user_id: input.actorUserId });
+  return { ...result, changed: true };
+};
+
+/**
+ * Says which country (and Malaysian state) a site is in. From then on a new electricity rate starts in that country's
+ * currency and tax, its published tariffs are offered, and carbon uses its grid factor. Rates already saved keep their own currency.
+ */
+export const setEnergyProjectRegion = (input: {
+  metadataStore: MetadataStore;
+  projectId: string;
+  region: EnergyIqProjectRegion;
+}): { projectId: string; workspaceId: string; previous: EnergyIqProjectRegion | null; region: EnergyIqProjectRegion; changed: boolean } => {
+  const project = requireProject(input.metadataStore, input.projectId);
+  let region: EnergyIqProjectRegion;
+  try {
+    region = normalizeProjectRegion(input.region);
+  } catch {
+    throw new AuthError(400, "BAD_REQUEST", "Choose Singapore or Malaysia; a state is a Malaysian state code such as PNG.");
+  }
+  const previous = project.region ?? null;
+  const result = { projectId: project.id, workspaceId: project.workspace_id, previous, region };
+  if (previous?.country === region.country && (previous.state ?? "") === (region.state ?? "")) return { ...result, changed: false };
+  input.metadataStore.energyIq.setProjectRegion(project.id, region);
   return { ...result, changed: true };
 };
 

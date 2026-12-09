@@ -679,6 +679,14 @@ export const configApi = {
     });
   },
 
+  /** Says which country (and Malaysian state) a site is in: new rates then start in its currency, tax and tariffs. Admins only. */
+  setEnergyAdminProjectRegion(projectId: string, region: EnergyProjectRegionDto): Promise<{ region: EnergyProjectRegionDto }> {
+    return requestEnvelope(`/api/v1/energy/admin/projects/${encodeURIComponent(projectId)}/region`, {
+      method: "POST",
+      body: JSON.stringify(region),
+    });
+  },
+
   /** Archives a project (hidden from customers, data kept) or restores it. */
   setEnergyAdminProjectArchived(projectId: string, archived: boolean): Promise<{ organisations: EnergyAdminOrganisationDto[] }> {
     return requestEnvelope(`/api/v1/energy/admin/projects/${encodeURIComponent(projectId)}/archive`, {

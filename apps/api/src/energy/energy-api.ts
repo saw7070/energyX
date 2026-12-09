@@ -537,6 +537,21 @@ export const handleEnergyApiRequest = async (
           }))
         };
       }
+      if (segments[1] === "projects" && segments[2] && segments[3] === "region"
+        && segments.length === 4 && request.method === "POST") {
+        const body = requireRecord(await readJsonBody(request));
+        return {
+          status: 200,
+          body: createSuccessResult(service.setProjectRegion({
+            actorUserId: user.id,
+            projectId: decodeURIComponent(segments[2]),
+            region: {
+              country: body.country as EnergyIqProjectRegion["country"],
+              ...(typeof body.state === "string" && body.state.trim() ? { state: body.state } : {})
+            }
+          }))
+        };
+      }
       if (segments[1] === "projects" && segments[2] && segments[3] === "move"
         && segments.length === 4 && request.method === "POST") {
         const body = requireRecord(await readJsonBody(request));

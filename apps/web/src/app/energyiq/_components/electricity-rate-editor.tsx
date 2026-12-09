@@ -8,6 +8,8 @@ import { intlLocale, translatorFor, type EnergyIqLocale, type Translate } from "
 import { dateRange } from "./operating-hours-view";
 import { electricityRateMessages } from "./operating-policy-messages";
 import { withCurrency } from "./money";
+import { newSiteMessages } from "./new-site-messages";
+import { COUNTRY_DEFAULTS, type TariffPreset } from "./site-region";
 import styles from "./project-configuration-view.module.css";
 
 /** One rate period as a person reads it off the bill: local calendar days, end day included. */
@@ -96,6 +98,31 @@ export function nextRateDraft(drafts: RateDraft[], key: string): RateDraft {
   };
 }
 
+/** The published tariffs offered for the site's country; sites with no country count as Singapore. */
+export const tariffPresetsFor = (region?: EnergyProjectRegionDto): TariffPreset[] => COUNTRY_DEFAULTS[region?.country ?? "SG"].tariffs;
+
+/**
+ * Fills a period's prices, tax and charges from a published tariff, keeping its dates and location.
+ * The plan is named in English, as the New project form saves it, so reports read the same in every language.
+ */
+export function draftWithPlan(draft: RateDraft, preset: TariffPreset): RateDraft {
+  const { peak: _peak, fixedCharges: _fixedCharges, plan: _plan, ...kept } = draft;
+  return {
+    ...kept,
+    ...rateDefaults({ country: preset.country }),
+    rate: String(preset.rate),
+    ...(preset.peak ? { peak: { rate: String(preset.peak.rate), days: [...preset.peak.days], from: preset.peak.from, to: preset.peak.to, holidaysOffPeak: true } } : {}),
+    ...(preset.fixedCharges.length ? { fixedCharges: preset.fixedCharges } : {}),
+    plan: { id: preset.id, label: translatorFor(newSiteMessages, "en")(`plan.${preset.id}`), source: preset.source },
+  };
+}
+
+/** The person's own price: the prices stay as typed, and the published plan and its charges are dropped. */
+export function draftWithOwnPrice(draft: RateDraft): RateDraft {
+  const { fixedCharges: _fixedCharges, plan: _plan, ...kept } = draft;
+  return kept;
+}
+
 /** Checks the periods in plain words and converts them to what the server stores (instants, end exclusive). */
 export function rateEntriesForSave(drafts: RateDraft[], timeZone: string, locale: EnergyIqLocale = "en"): EnergyTariffScheduleEntryInputDto[] {
   const t = translatorFor(electricityRateMessages, locale);
@@ -168,6 +195,9 @@ export function ElectricityRateEditor({ projectId, revision, timezone, region, s
   const { locale } = useEnergyIqLocale();
   const today = localDay(new Date().toISOString(), timezone);
   const update = (key: string, patch: Partial<RateDraft>) => setDrafts(current => current.map(draft => draft.key === key ? { ...draft, ...patch } : draft));
+  const replace = (key: string, next: (draft: RateDraft) => RateDraft) => setDrafts(current => current.map(draft => draft.key === key ? next(draft) : draft));
+  const site = useMessages(newSiteMessages);
+  const presets = tariffPresetsFor(region);
   const save = async () => {
     setError("");
     let entries: EnergyTariffScheduleEntryInputDto[];
@@ -185,11 +215,25 @@ export function ElectricityRateEditor({ projectId, revision, timezone, region, s
       return <fieldset key={draft.key} className={styles.rateEditorPeriod}>
         <legend>{t("editor.period", { number: index + 1 })}<span>{t(`state.${state}`)}</span></legend>
         {drafts.length > 1 && <button type="button" className={styles.rateEditorRemove} onClick={() => setDrafts(current => current.filter(item => item.key !== draft.key))}>{t("remove")}</button>}
+        {presets.length > 0 && <div className={`${styles.rateEditorGrid} ${styles.rateEditorPlan}`}>
+          <label><span>{t("plan.label")}</span>
+            <select value={draft.plan?.id ?? "custom"} onChange={event => {
+              const preset = presets.find(item => item.id === event.target.value);
+              if (preset) replace(draft.key, current => draftWithPlan(current, preset));
+              else if (event.target.value === "custom") replace(draft.key, draftWithOwnPrice);
+            }}>
+              {presets.map(preset => <option key={preset.id} value={preset.id}>{site(`plan.${preset.id}`)}</option>)}
+              {draft.plan && draft.plan.id !== "custom" && !presets.some(preset => preset.id === draft.plan!.id) && <option value={draft.plan.id}>{draft.plan.label}</option>}
+              <option value="custom">{site("plan.custom")}</option>
+            </select>
+            <small>{t("plan.hint")}</small>
+          </label>
+        </div>}
         <div className={styles.rateEditorGrid}>
           <label><span>{t("startDate")}</span><input type="date" value={draft.from} onChange={event => update(draft.key, { from: event.target.value })} /></label>
           <label><span>{t("endDate")}</span><input type="date" value={draft.to} min={draft.from || undefined} onChange={event => update(draft.key, { to: event.target.value })} /><small>{t("endDateHint")}</small></label>
           {draft.peak && <label><span>{t("peakPrice")}</span><div className={styles.rateEditorMoney}><b>{draft.currency}</b><input type="number" inputMode="decimal" step="0.0001" min="0" value={draft.peak.rate} onChange={event => update(draft.key, { peak: { ...draft.peak!, rate: event.target.value } })} /></div></label>}
-          <label><span>{draft.peak ? t("offPeakPrice") : t("pricePerKwh")}</span><div className={styles.rateEditorMoney}><b>{draft.currency}</b><input type="number" inputMode="decimal" step="0.0001" min="0" placeholder="0.3191" value={draft.rate} onChange={event => update(draft.key, { rate: event.target.value })} /></div></label>
+          <label><span>{draft.peak ? t("offPeakPrice") : t("pricePerKwh")}</span><div className={styles.rateEditorMoney}><b>{draft.currency}</b><input type="number" inputMode="decimal" step="0.0001" min="0" placeholder={String(presets[0]?.rate ?? 0.3191)} value={draft.rate} onChange={event => update(draft.key, { rate: event.target.value })} /></div></label>
           <label><span>{t("billBasis")}</span><select value={draft.basis} onChange={event => update(draft.key, { basis: event.target.value as RateDraft["basis"] })}>
             <option value="tax_exclusive">{t("basis.before", { tax })}</option>
             <option value="tax_inclusive">{t("basis.including", { tax })}</option>
