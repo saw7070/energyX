@@ -18,6 +18,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { EnergyIqLiveMeterStore } from "@datafoundry/metadata";
 
 import { logger } from "../observability/logger.js";
+import { tuyaDeviceFieldNames } from "./tuya-openapi-client.js";
 
 const log = logger.child({ component: "meter-gateways" });
 /** Links are read again after this long. */
@@ -113,7 +114,48 @@ export async function refreshGatewayLinks(input: {
   store.replaceGatewayLinks(input.projectId, links, new Date(input.now));
   const linked = links.filter((link) => link.gatewayDeviceId).length;
   log.info("refreshed", { project_id: input.projectId, meters: links.length, linked, calls });
+  if (linked < links.length) log.info("gateway lookup details", gatewayLookupDetails({ projectId: input.projectId, devices: input.devices, bound, candidates: candidates.length, calls, canAskGateways: !!input.listSubDevices }));
   return { refreshed: true, linked, calls };
+}
+
+const countBy = (values: readonly string[]): Record<string, number> => {
+  const counts: Record<string, number> = {};
+  for (const value of values) counts[value] = (counts[value] ?? 0) + 1;
+  return counts;
+};
+
+/**
+ * What Tuya's device list said, when some meters' gateway could not be found: kinds of device, the `sub` flags, how
+ * many name a gateway, the product names of the devices that are not meters (a gateway's product says so) and the
+ * field names the list gives. Never a device ID or a device's own name. Logged at most about once a day per site.
+ */
+export function gatewayLookupDetails(input: {
+  projectId: string;
+  devices: readonly GatewayListDevice[];
+  bound: ReadonlySet<string>;
+  candidates: number;
+  calls: number;
+  canAskGateways: boolean;
+}): Record<string, unknown> {
+  const meters = input.devices.filter((device) => input.bound.has(device.id));
+  const others = input.devices.filter((device) => !input.bound.has(device.id));
+  const fields = new Set<string>();
+  for (const device of input.devices) for (const name of tuyaDeviceFieldNames(device) ?? []) fields.add(name);
+  return {
+    project_id: input.projectId,
+    devices: input.devices.length,
+    meters_bound: input.bound.size,
+    meters_listed: meters.length,
+    categories: countBy(input.devices.map((device) => device.category ?? "none")),
+    meter_categories: countBy(meters.map((device) => device.category ?? "none")),
+    meter_sub: countBy(meters.map((device) => (device.sub === undefined ? "missing" : String(device.sub)))),
+    gateway_named: input.devices.filter((device) => device.gatewayId).length,
+    other_products: [...new Set(others.map((device) => (device.productName ?? "none").slice(0, 40)))].slice(0, 12),
+    gateway_candidates: input.candidates,
+    sub_device_calls: input.calls,
+    can_ask_gateways: input.canAskGateways,
+    fields: [...fields].sort().slice(0, 60),
+  };
 }
 
 export type MeterGateway = { /** Opaque: safe to use in keys. */ key: string; name?: string };

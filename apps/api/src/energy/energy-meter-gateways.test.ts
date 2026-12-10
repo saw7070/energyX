@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
-import { GATEWAY_LINK_MAX_CALLS, GATEWAY_LINK_REFRESH_MS, liveDeviceRef, readMeterGateways, refreshGatewayLinks, type GatewayListDevice } from "./energy-meter-gateways.js";
+import { GATEWAY_LINK_MAX_CALLS, GATEWAY_LINK_REFRESH_MS, gatewayLookupDetails, liveDeviceRef, readMeterGateways, refreshGatewayLinks, type GatewayListDevice } from "./energy-meter-gateways.js";
 
 const T0 = Date.parse("2026-12-10T02:00:00.000Z");
 const SITE = "site-a";
@@ -17,6 +17,22 @@ const gateway = (id: string, name: string, extra: Partial<GatewayListDevice> = {
 const meter = (id: string, extra: Partial<GatewayListDevice> = {}): GatewayListDevice => ({ id, name: id, category: "zndb", online: true, ...extra });
 
 describe("Meter gateways", () => {
+  it("says what the device list held when a gateway cannot be found, without device IDs or names", () => {
+    const devices = [
+      meter("zigbeemeter01", { name: "Lift L17", sub: true, productName: "Smart Meter" }),
+      meter("zigbeemeter02", { name: "Pump room", productName: "Smart Meter" }),
+      { id: "otherdevice01", name: "Office gateway", category: "dj", online: true, productName: "Zigbee Hub Pro" },
+    ];
+    const details = gatewayLookupDetails({ projectId: SITE, devices, bound: new Set(["zigbeemeter01", "zigbeemeter02", "wifimeter0001"]), candidates: 0, calls: 0, canAskGateways: true });
+    expect(details).toMatchObject({
+      project_id: SITE, devices: 3, meters_bound: 3, meters_listed: 2,
+      categories: { zndb: 2, dj: 1 }, meter_categories: { zndb: 2 }, meter_sub: { true: 1, missing: 1 },
+      gateway_named: 0, other_products: ["Zigbee Hub Pro"], gateway_candidates: 0, sub_device_calls: 0, can_ask_gateways: true,
+    });
+    const text = JSON.stringify(details);
+    for (const secret of ["zigbeemeter01", "zigbeemeter02", "otherdevice01", "Lift L17", "Pump room", "Office gateway"]) expect(text).not.toContain(secret);
+  });
+
   it("links each meter to the gateway Tuya names on the device list, without asking for sub-devices", async () => {
     await withDb(async (db) => {
       const listSubDevices = vi.fn(async () => [] as string[]);
