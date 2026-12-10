@@ -55,7 +55,7 @@ import { initializeEnergyIqSourceSyncSchema } from "./energyiq-source-sync-store
 import { initializeEnergyIqLiveConnectorSchema } from "./energyiq-live-connector-store.js";
 import { allowSixMonthReadingRetention, initializeEnergyIqReadingRetentionSchema } from "./energyiq-reading-retention-store.js";
 import { ENERGYIQ_ORGANISATION_ADMIN_ROLE_ID, initializeEnergyIqAccessRoleSchema, upgradeSeededOrganisationAdminRole } from "./energyiq-access-role-store.js";
-import { initializeEnergyIqSavingsChecksSchema, initializeEnergyIqTargetsSchema, migrateEnergyIqTargetsPeakDemand } from "./energyiq-targets-store.js";
+import { initializeEnergyIqSavingsChecksSchema, initializeEnergyIqTargetsSchema, migrateEnergyIqSavingsChecksVerification, migrateEnergyIqTargetsPeakDemand } from "./energyiq-targets-store.js";
 import { initializeEnergyIqBillingPaymentsSchema, initializeEnergyIqBillingSchema } from "./energyiq-billing-store.js";
 import { migrateEnergyIqTelegramAlerts } from "./energyiq-telegram-store.js";
 import { migrateEnergyIqMeterVoltageAndGateways } from "./energyiq-live-meter-store.js";
@@ -4961,6 +4961,15 @@ const runMigrations = (db: DatabaseSync): void => {
     "Add each live meter's latest voltage and recent voltage checks, each site's low-voltage alert settings, and the Tuya gateway each meter is behind",
     () => {
       migrateEnergyIqMeterVoltageAndGateways(db);
+    },
+    { atomic: true },
+  );
+  runSchemaMigration(
+    db,
+    "0066_energyiq_savings_verification",
+    "Add the expected saving of a change recorded on site, and the baseline its verified saving is measured against",
+    () => {
+      migrateEnergyIqSavingsChecksVerification(db);
     },
     { atomic: true },
   );

@@ -19,6 +19,8 @@ export * from "./always-on-by-design.js";
 export * from "./daytime-use.js";
 export * from "./before-after.js";
 export * from "./before-after-messages.js";
+export * from "./verified-savings.js";
+export * from "./verified-savings-messages.js";
 export * from "./report-style.js";
 export * from "./report-period.js";
 export * from "./site-report-snapshot.js";

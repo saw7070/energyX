@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createMetadataStore, migrateEnergyIqTargetsPeakDemand, type MetadataStore } from "./index.js";
+import { createMetadataStore, migrateEnergyIqSavingsChecksVerification, migrateEnergyIqTargetsPeakDemand, type MetadataStore } from "./index.js";
 
 describe("EnergyIQ targets store", () => {
   let root: string;
@@ -90,6 +90,50 @@ describe("EnergyIQ targets store", () => {
     expect(() => targets.updateSavingsCheck("missing", { name: "x", changeDate: "2026-11-02" }, now)).toThrow("ENERGYIQ_SAVINGS_CHECK_NOT_FOUND");
     expect(targets.deleteSavingsCheck(led.id)).toBe(true);
     expect(targets.listSavingsChecks("site-a")).toHaveLength(2);
+  });
+
+  it("keeps an optional expected saving and drops the saved baseline when the date or meters change", () => {
+    const targets = metadata.energyIq.targets;
+    const now = new Date("2026-11-10T00:00:00.000Z");
+    const plain = targets.createSavingsCheck("site-a", { name: "Timer moved", changeDate: "2026-10-01", expectedKwhPerMonth: "" }, "user-1", now);
+    expect(plain.expectedKwhPerMonth).toBeUndefined();
+    const lights = targets.createSavingsCheck("site-a", { name: "Corridor lights: earlier night step-down", changeDate: "2026-11-01", meterIds: ["m1", "m2"], expectedKwhPerMonth: 412.34 }, "user-1", now);
+    expect(lights.expectedKwhPerMonth).toBe(412.3);
+    expect(() => targets.createSavingsCheck("site-a", { name: "x", changeDate: "2026-11-01", expectedKwhPerMonth: -5 }, "user-1", now)).toThrow("ENERGYIQ_SAVINGS_CHECK_EXPECTED_INVALID");
+    expect(() => targets.createSavingsCheck("site-a", { name: "x", changeDate: "2026-11-01", expectedKwhPerMonth: "lots" }, "user-1", now)).toThrow("ENERGYIQ_SAVINGS_CHECK_EXPECTED_INVALID");
+
+    const baseline = { key: "v1|2026-11-01|m1,m2", savedAt: now.toISOString(), model: { days: 28 } };
+    targets.saveSavingsBaseline(lights.id, baseline);
+    expect(targets.getSavingsCheck(lights.id)?.baseline).toEqual(baseline);
+    // A new name, note or expected saving keeps the baseline; the meters in another order are the same meters.
+    targets.updateSavingsCheck(lights.id, { name: "Corridor lights", changeDate: "2026-11-01", meterIds: ["m2", "m1"], note: "Blocks A–C", expectedKwhPerMonth: null }, now);
+    const renamed = targets.getSavingsCheck(lights.id)!;
+    expect(renamed).toMatchObject({ name: "Corridor lights", note: "Blocks A–C", baseline });
+    expect(renamed.expectedKwhPerMonth).toBeUndefined();
+    // Left out of an update, the expected saving stays as it was.
+    targets.updateSavingsCheck(lights.id, { name: "Corridor lights", changeDate: "2026-11-01", meterIds: ["m1", "m2"], expectedKwhPerMonth: 300 }, now);
+    targets.updateSavingsCheck(lights.id, { name: "Corridor lights", changeDate: "2026-11-01", meterIds: ["m1", "m2"] }, now);
+    expect(targets.getSavingsCheck(lights.id)?.expectedKwhPerMonth).toBe(300);
+    // Another date, or other meters, is measured against a new baseline.
+    targets.updateSavingsCheck(lights.id, { name: "Corridor lights", changeDate: "2026-11-02", meterIds: ["m1", "m2"] }, now);
+    expect(targets.getSavingsCheck(lights.id)?.baseline).toBeUndefined();
+    targets.saveSavingsBaseline(lights.id, baseline);
+    targets.updateSavingsCheck(lights.id, { name: "Corridor lights", changeDate: "2026-11-02", meterIds: ["m1"] }, now);
+    expect(targets.getSavingsCheck(lights.id)?.baseline).toBeUndefined();
+  });
+
+  it("adds the expected saving and saved baseline to a table made before migration 0066, twice safely", () => {
+    const db = metadata.db;
+    db.exec(`
+      DROP TABLE energyiq_savings_checks;
+      CREATE TABLE energyiq_savings_checks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, change_date TEXT NOT NULL, meter_ids_json TEXT NOT NULL, note TEXT, created_by TEXT, created_at TEXT NOT NULL);
+      INSERT INTO energyiq_savings_checks VALUES ('savings-check-old', 'site-a', 'LED fittings', '2026-10-05', '[]', NULL, 'user-1', '2026-10-06T00:00:00.000Z');
+    `);
+    migrateEnergyIqSavingsChecksVerification(db);
+    migrateEnergyIqSavingsChecksVerification(db);
+    const targets = metadata.energyIq.targets;
+    expect(targets.getSavingsCheck("savings-check-old")).toEqual({ id: "savings-check-old", projectId: "site-a", name: "LED fittings", changeDate: "2026-10-05", meterIds: [], createdBy: "user-1", createdAt: "2026-10-06T00:00:00.000Z" });
+    expect(targets.updateSavingsCheck("savings-check-old", { name: "LED fittings", changeDate: "2026-10-05", expectedKwhPerMonth: 300 }).expectedKwhPerMonth).toBe(300);
   });
 
   it("records each alert once and lists recent ones newest first", () => {

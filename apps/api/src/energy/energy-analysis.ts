@@ -1758,6 +1758,12 @@ export const executeEnergyScopeAnalysis = async (input: {
   includeMeterOperationalBreakdown?: boolean;
   includeImmediateChildDailyTotals?: boolean;
   profile?: "full" | "explorer";
+  /**
+   * Explorer profile only: meters below the scope that get their own hourly series even at the project scope (which
+   * otherwise gives one only to meters placed on the project itself). A verified saving measures the meters a change
+   * affects from them, without running the analysis once per space.
+   */
+  trendMeterIds?: readonly string[];
 }): Promise<EnergyScopeAnalysis> => {
   const explorerProfile = input.profile === "explorer";
   const ruleRevisions = input.ruleRevisions
@@ -1913,6 +1919,7 @@ export const executeEnergyScopeAnalysis = async (input: {
   }) : [];
   // Inside one space (not the whole project) every meter below it gets a series, for per-circuit hourly views.
   const isProjectScope = selectedNode.node_type === "project" || !selectedNode.parent_id;
+  const requestedTrendMeters = new Set(input.trendMeterIds ?? []);
   // One series per meter type over the official meters, so daily splits by type add up to the official total.
   const officialByCategory = new Map<string, string[]>();
   for (const meter of explorerMeters) {
@@ -1933,7 +1940,7 @@ export const executeEnergyScopeAnalysis = async (input: {
   const trendRoutes = explorerProfile ? [
     { id: "__scope__", meters: aggregateMeterNodeIds },
     ...[...officialByCategory].map(([category, meters]) => ({ id: `__category__:${category}`, meters })),
-    ...explorerMeters.filter(m => m.kind === "physical" && (m.scopeId === selectedNode.id || (!isProjectScope && explorerMeters.length <= MAX_DESCENDANT_METER_TRENDS)))
+    ...explorerMeters.filter(m => m.kind === "physical" && (m.scopeId === selectedNode.id || (!isProjectScope && explorerMeters.length <= MAX_DESCENDANT_METER_TRENDS) || requestedTrendMeters.has(m.id)))
       .map(m => ({id: m.id, meters: [m.id]})),
     ...virtualTrendRoutes,
   ] : [];

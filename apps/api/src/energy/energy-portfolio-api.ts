@@ -33,11 +33,22 @@ import { isDeliverableEmail, siteAlertRecipients, workspaceTeam } from "./energy
  *                                         hours and rate, or notes; super admins too)
  *   PUT|DELETE projects/:id/savings-checks/:checkId
  *                                          change or remove one (the same people)
+ *   GET  projects/:id/savings-checks/results
+ *                                          every change with its verified saving, without the day-by-day figures
+ *                                          (people who may read the site's reports)
+ *   GET  projects/:id/savings-checks/:checkId/result
+ *                                          one change's verified saving, day by day (the same people)
  *   GET|POST report-schedules, PUT|DELETE report-schedules/:id, POST report-schedules/:id/send
  *                                          scheduled report emails (people allowed to manage the client's people)
  * Returns undefined for any other path.
  */
 const NO_STORE = { "Cache-Control": "private, no-store" };
+/** A verified saving without its day-by-day figures, for the list. */
+const withoutDays = <T extends { days: unknown }>(saving: T): Omit<T, "days"> => {
+  const rest: Partial<T> = { ...saving };
+  delete rest.days;
+  return rest as Omit<T, "days">;
+};
 const MAX_CARBON_MONTHS = 24;
 
 export const handlePortfolioApi = async (
@@ -72,6 +83,29 @@ export const handlePortfolioApi = async (
     }
   }
 
+  if (segments[0] === "projects" && segments[2] === "savings-checks" && method === "GET"
+    && ((segments.length === 4 && segments[3] === "results") || (segments.length === 5 && segments[4] === "result"))) {
+    const projectId = decodeURIComponent(segments[1] ?? "");
+    const project = metadataStore.energyIq.getProject(projectId);
+    if (project.workspace_id !== context.workspaceId) throw new Error("ENERGYIQ_PROJECT_FORBIDDEN");
+    const capabilities = resolveEnergyProjectCapabilities({ metadataStore, userId: user.id, workspaceId: context.workspaceId, projectId });
+    if (!capabilities.readProjectInformation || !capabilities.readReports) throw new Error("ENERGYIQ_PROJECT_FORBIDDEN");
+    const checkId = segments.length === 5 ? decodeURIComponent(segments[3] ?? "") : null;
+    if (checkId) {
+      const check = metadataStore.energyIq.targets.getSavingsCheck(checkId);
+      if (!check || check.projectId !== projectId) throw new Error("ENERGYIQ_SAVINGS_CHECK_NOT_FOUND");
+    }
+    const { readVerifiedSavings } = await import("./energy-savings-verification.js");
+    const read = await readVerifiedSavings({ metadataStore, dataGateway: context.dataGateway, workspaceId: context.workspaceId, projectId, userId: user.id });
+    const canEdit = capabilities.editConfiguration;
+    if (checkId) {
+      const saving = read.savings.find(item => item.changeId === checkId);
+      if (!saving) throw new Error("ENERGYIQ_SAVINGS_CHECK_NOT_FOUND");
+      return { status: 200, headers: NO_STORE, body: createSuccessResult({ projectId, lastDate: read.lastDate, saving, canEdit }) };
+    }
+    return { status: 200, headers: NO_STORE, body: createSuccessResult({ projectId, lastDate: read.lastDate, savings: read.savings.map(withoutDays), canEdit }) };
+  }
+
   if (segments[0] === "projects" && segments[2] === "savings-checks" && (segments.length === 3 || segments.length === 4)) {
     const projectId = decodeURIComponent(segments[1] ?? "");
     const project = metadataStore.energyIq.getProject(projectId);
@@ -89,12 +123,12 @@ export const handlePortfolioApi = async (
       if (method === "DELETE") store.deleteSavingsCheck(check.id);
       else {
         const body = asRecord(await helpers.readJsonBody(request));
-        store.updateSavingsCheck(check.id, { name: body.name, changeDate: body.changeDate, meterIds: body.meterIds, note: body.note });
+        store.updateSavingsCheck(check.id, { name: body.name, changeDate: body.changeDate, meterIds: body.meterIds, note: body.note, expectedKwhPerMonth: body.expectedKwhPerMonth });
       }
     } else if (method === "POST") {
       if (!canEdit) throw new Error("ENERGYIQ_PROJECT_FORBIDDEN");
       const body = asRecord(await helpers.readJsonBody(request));
-      store.createSavingsCheck(projectId, { name: body.name, changeDate: body.changeDate, meterIds: body.meterIds, note: body.note }, user.id);
+      store.createSavingsCheck(projectId, { name: body.name, changeDate: body.changeDate, meterIds: body.meterIds, note: body.note, expectedKwhPerMonth: body.expectedKwhPerMonth }, user.id);
     } else if (method !== "GET") {
       return undefined;
     }
