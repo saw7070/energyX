@@ -1,4 +1,4 @@
-import { createMetadataStore, EnergyIqTelegramStore } from "@datafoundry/metadata";
+import { createMetadataStore, EnergyIqLiveMeterStore, EnergyIqTelegramStore } from "@datafoundry/metadata";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { PassThrough } from "node:stream";
@@ -187,6 +187,31 @@ describe("Telegram: meter alerts", () => {
     });
   });
 
+  it("names the gateway the stopped meters are behind when Tuya says which, and keeps meters on another gateway apart", async () => {
+    await withMetadata(async (metadata, chats) => {
+      chats.setChats(PROJECT, { operationsChatId: OPERATIONS }, "manager");
+      new EnergyIqLiveMeterStore(metadata.db).replaceGatewayLinks(PROJECT, [
+        { meterPointId: "Level 1", gatewayDeviceId: "gatewaydev001", gatewayName: "Gateway 264F board" },
+        { meterPointId: "Level 2", gatewayDeviceId: "gatewaydev001", gatewayName: "Gateway 264F board" },
+        { meterPointId: "Level 3", gatewayDeviceId: "gatewaydev002", gatewayName: "Plant gateway" },
+        { meterPointId: "pump", gatewayDeviceId: "gatewaydev002", gatewayName: "Plant gateway" },
+      ], new Date(sg("2026-11-17T09:00")));
+      const telegram = fakeTelegram();
+      await runMeterAlerts({ metadataStore: metadata, projectId: PROJECT, now: new Date(sg("2026-11-18T03:00")), env: {}, telegram, read: async () => site({ through: "2026-11-18T02", blockQuiet: "2026-11-17T10:30" }), publicBaseUrl: PUBLIC });
+      expect(telegram.sent.map((message) => message.text.split("\n\n").slice(0, 2))).toEqual([
+        [
+          "Tuya Office: 2 meters behind Gateway 264F board stopped sending readings",
+          "They have sent nothing since about 17 Nov, 10:30 am. Every meter behind Gateway 264F board has stopped, so the gateway, or its power or internet connection, is most likely down. Please send someone to check on site.",
+        ],
+        [
+          "Tuya Office: Level 3 has stopped sending readings (behind Plant gateway)",
+          "Nothing received since 17 Nov, 10:30 am. Other meters behind Plant gateway are still sending, so the gateway looks fine. Please check this meter's power (its breaker) and that it is within range of the gateway.",
+        ],
+      ]);
+      expect(JSON.stringify(telegram.sent)).not.toContain("gatewaydev");
+    });
+  });
+
   it("says the whole site is down when every meter stopped together, and a lone meter is its own message", async () => {
     await withMetadata(async (metadata, chats) => {
       chats.setChats(PROJECT, { alertsChatId: ALERTS }, "manager");
@@ -340,6 +365,38 @@ describe("Telegram: the live check", () => {
       await run(T0 + 91 * MIN);
       expect(telegram.sent).toHaveLength(2);
       expect(chats.listLiveOffline(PROJECT)).toEqual([]);
+    });
+  });
+
+  it("names the gateway within the hour, and says it looks down only when none of the meters behind it is online", async () => {
+    const links = (metadata: ReturnType<typeof createMetadataStore>, withMainMeter: boolean) => new EnergyIqLiveMeterStore(metadata.db).replaceGatewayLinks(PROJECT, [
+      ...BLOCK.map((meterPointId) => ({ meterPointId, gatewayDeviceId: "gatewaydev001", gatewayName: "Gateway 264F board" })),
+      { meterPointId: "panel-b-total", gatewayDeviceId: withMainMeter ? "gatewaydev001" : "gatewaydev002", gatewayName: withMainMeter ? "Gateway 264F board" : "Plant gateway" },
+    ], new Date(T0));
+    const status = (metadata: ReturnType<typeof createMetadataStore>, at: number, blockOnline: boolean) => recordDeviceStatus({
+      db: metadata.db, projectId: PROJECT, checkedAt: at,
+      statuses: [...BLOCK.map((meterPointId) => ({ meterPointId, online: blockOnline })), { meterPointId: "panel-b-total", online: true }],
+    });
+    await withMetadata(async (metadata, chats) => {
+      chats.setChats(PROJECT, { operationsChatId: OPERATIONS }, "manager");
+      links(metadata, false);
+      const telegram = fakeTelegram();
+      for (const [at, online] of [[T0, true], [T0 + 15 * MIN, false], [T0 + 30 * MIN, false], [T0 + 45 * MIN, false]] as const) status(metadata, at, online);
+      await runLiveTelegramAlerts({ metadataStore: metadata, projectId: PROJECT, now: new Date(T0 + 46 * MIN), telegram });
+      expect(telegram.sent).toHaveLength(1);
+      expect(telegram.sent[0]!.text).toMatch(/^Tuya Office: 3 meters behind Gateway 264F board went offline\n\nThey have been offline since about 2 Oct, 10:15 am\. Every meter behind Gateway 264F board has stopped, so the gateway, or its power or internet connection, is most likely down\. Please send someone to check on site\./u);
+      status(metadata, T0 + 60 * MIN, true);
+      await runLiveTelegramAlerts({ metadataStore: metadata, projectId: PROJECT, now: new Date(T0 + 61 * MIN), telegram });
+      expect(telegram.sent[1]!.text).toContain("Tuya Office: 3 meters behind Gateway 264F board are back online");
+    });
+    await withMetadata(async (metadata, chats) => {
+      chats.setChats(PROJECT, { operationsChatId: OPERATIONS }, "manager");
+      // The main meter behind the same gateway is still online: the gateway is fine.
+      links(metadata, true);
+      const telegram = fakeTelegram();
+      for (const [at, online] of [[T0, true], [T0 + 15 * MIN, false], [T0 + 30 * MIN, false], [T0 + 45 * MIN, false]] as const) status(metadata, at, online);
+      await runLiveTelegramAlerts({ metadataStore: metadata, projectId: PROJECT, now: new Date(T0 + 46 * MIN), telegram });
+      expect(telegram.sent[0]!.text).toMatch(/^Tuya Office: 3 meters behind Gateway 264F board went offline at about the same time\n\nThey have been offline since about 2 Oct, 10:15 am\. Other meters behind Gateway 264F board are still online, so the gateway looks fine\. Please check these meters' power \(their breaker\) and that they are within range of the gateway\./u);
     });
   });
 

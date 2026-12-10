@@ -181,6 +181,29 @@ describe("LiveConnectionPanel", () => {
     expect(container.querySelectorAll("tbody tr")[1]!.textContent).toContain("Device offline");
   });
 
+  it("shows each meter's latest voltage per phase and the gateway it is behind", async () => {
+    api.liveConnectionRequest.mockImplementation(async (_projectId: string, action = "") => {
+      if (action === "devices") return { devices };
+      return { connection: connection({
+        managedByServer: true,
+        connected: true,
+        ready: true,
+        matchedCount: 2,
+        meters: [
+          { ...meters[0]!, device: { ref: devices[0]!.ref, name: "" }, voltage: { volts: [231.4, null, 229.6], readAt: new Date().toISOString() }, gatewayName: "Gateway 264F board" },
+          { ...meters[1]!, device: { ref: devices[1]!.ref, name: "" } },
+        ],
+      }) };
+    });
+    await act(async () => root.render(<LiveConnectionPanel projectId="p" />));
+    await flush();
+    const [incoming, aircon] = [...container.querySelectorAll("tbody tr")];
+    expect(incoming!.textContent).toContain("Voltage 231 / – / 230 V");
+    expect(incoming!.textContent).toContain("Behind Gateway 264F board");
+    expect(aircon!.textContent).not.toContain("Voltage");
+    expect(aircon!.textContent).not.toContain("Behind");
+  });
+
   it("shows whether each meter is live, and edits or removes one meter at a time", async () => {
     const matched = (refs: Record<string, string | undefined>) => connection({
       connected: true,

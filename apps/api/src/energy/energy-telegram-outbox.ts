@@ -141,6 +141,26 @@ export async function sendFollowingUpgrade(input: { store: EnergyIqTelegramStore
 
 export type QuietMeter = { id: string; name: string; since: string };
 
+/**
+ * Items split by the gateway they are behind, keeping their order: one group per known gateway, then one of the items
+ * whose gateway is not known (no `gateway`).
+ */
+export const splitByGateway = <T, G extends { key: string }>(items: readonly T[], gatewayOf: (item: T) => G | undefined): Array<{ gateway?: G; items: T[] }> => {
+  const known = new Map<string, { gateway: G; items: T[] }>();
+  const unknown: T[] = [];
+  for (const item of items) {
+    const gateway = gatewayOf(item);
+    if (!gateway) {
+      unknown.push(item);
+      continue;
+    }
+    const group = known.get(gateway.key) ?? { gateway, items: [] };
+    group.items.push(item);
+    known.set(gateway.key, group);
+  }
+  return [...known.values(), ...(unknown.length ? [{ items: unknown }] : [])];
+};
+
 /** Items whose time is within an hour of the first of their group, together; oldest first. */
 export const clusterByTime = <T>(items: readonly T[], at: (item: T) => string, windowMs = HOUR_MS): T[][] => {
   const groups: T[][] = [];
@@ -166,14 +186,23 @@ const listed = (meters: readonly QuietMeter[]): string => [
 ].join("\n");
 
 /**
- * The operations message for meters that stopped sending (`live`: Tuya reports them offline) within an hour of each
- * other. Two or more together most likely share a gateway that lost power or its internet connection, so someone
- * should go and look; `everyMeter` says the whole site went quiet.
+ * The gateway a group of meters is behind, when Tuya says so (energy-meter-gateways.ts): its name, and whether every
+ * meter behind it has stopped (`allDown`: the gateway itself is most likely down) or some are still sending (the
+ * gateway is fine; the meters that stopped are the ones to check).
  */
-export const offlineTelegramText = (input: { site: string; timezone: string; meters: readonly QuietMeter[]; everyMeter: boolean; live: boolean; link: string }): string => {
+export type QuietGateway = { name?: string; allDown: boolean };
+
+/**
+ * The operations message for meters that stopped sending (`live`: Tuya reports them offline) within an hour of each
+ * other. With their `gateway` known it says whether that gateway looks down. Without it, two or more together most
+ * likely share a gateway that lost power or its internet connection, so someone should go and look; `everyMeter` says
+ * the whole site went quiet.
+ */
+export const offlineTelegramText = (input: { site: string; timezone: string; meters: readonly QuietMeter[]; everyMeter: boolean; live: boolean; link: string; gateway?: QuietGateway }): string => {
   const { site, meters, live } = input;
   const since = [...meters].map((meter) => meter.since).sort()[0] ?? new Date().toISOString();
   const when = formatTime(since, input.timezone);
+  if (input.gateway) return gatewayOfflineText({ ...input, gateway: input.gateway, when });
   if (meters.length === 1) {
     return [
       `${site}: ${meters[0]!.name} ${live ? "has gone offline" : "has stopped sending readings"}`,
@@ -192,11 +221,29 @@ export const offlineTelegramText = (input: { site: string; timezone: string; met
   ].filter(Boolean).join("\n\n");
 };
 
+/** offlineTelegramText for meters whose gateway is known. */
+const gatewayOfflineText = (input: { site: string; meters: readonly QuietMeter[]; live: boolean; link: string; gateway: QuietGateway; when: string }): string => {
+  const { site, meters, live, gateway, when } = input;
+  const one = meters.length === 1;
+  const named = gateway.name ?? (one ? "its gateway" : "their gateway");
+  const stopped = live ? (one ? "has gone offline" : "went offline") : (one ? "has stopped sending readings" : "stopped sending readings");
+  const headline = one
+    ? `${site}: ${meters[0]!.name} ${stopped}${gateway.name ? ` (behind ${gateway.name})` : ""}`
+    : `${site}: ${meters.length} meters behind ${named} ${stopped}${gateway.allDown ? "" : " at about the same time"}`;
+  const since = one ? `${live ? "Offline" : "Nothing received"} since ${when}.` : `They have ${live ? "been offline" : "sent nothing"} since about ${when}.`;
+  const advice = gateway.allDown
+    ? one
+      ? `It is the only meter behind ${named}, so please check that both still have power and that the gateway is online.`
+      : `Every meter behind ${named} has stopped, so the gateway, or its power or internet connection, is most likely down. Please send someone to check on site.`
+    : `Other meters behind ${named} are still ${live ? "online" : "sending"}, so the gateway looks fine. Please check ${one ? "this meter's" : "these meters'"} power (${one ? "its" : "their"} breaker) and that ${one ? "it is" : "they are"} within range of the gateway.`;
+  return [headline, `${since} ${advice}`, one ? "" : listed(meters), input.link].filter(Boolean).join("\n\n");
+};
+
 /** The operations message for meters sending again (`live`: back online), with when they stopped and came back. */
-export const backTelegramText = (input: { site: string; timezone: string; meters: readonly QuietMeter[]; back: string; live: boolean; link: string }): string => {
+export const backTelegramText = (input: { site: string; timezone: string; meters: readonly QuietMeter[]; back: string; live: boolean; link: string; gateway?: string }): string => {
   const { site, meters, live } = input;
   const since = [...meters].map((meter) => meter.since).sort()[0] ?? input.back;
-  const who = meters.length === 1 ? meters[0]!.name : `${meters.length} meters`;
+  const who = meters.length === 1 ? meters[0]!.name : `${meters.length} meters${input.gateway ? ` behind ${input.gateway}` : ""}`;
   return [
     `${site}: ${who} ${meters.length === 1 ? "is" : "are"} ${live ? "back online" : "sending readings again"}`,
     `${live ? "Offline" : "No readings"} from ${formatTime(since, input.timezone)} to ${formatTime(input.back, input.timezone)}. Nothing more to do unless it happens again.`,

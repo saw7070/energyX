@@ -34,8 +34,9 @@ export type SiteAlertTarget = {
 
 /**
  * A meter alert (energy-meter-alerts.ts): meters that stopped sending (for the people who look after the hardware), a
- * meter that used power it never should, and unusual hourly use (for the people who run the site). `readKey` is the key
- * a reader marks read: for meters that are sending again it is a new one, so the news that they are back is shown once.
+ * meter that used power it never should, unusual hourly use, and a voltage that stayed low (energy-voltage-alerts.ts)
+ * (for the people who run the site). `readKey` is the key a reader marks read: for meters that are sending again, or a
+ * voltage back to normal, it is a new one, so that news is shown once.
  */
 export type SiteAlertMeter = {
   key: string;
@@ -62,7 +63,7 @@ export type SiteAlerts = {
 
 /** Only recent reports are news; older ones live in Reports. */
 const REPORT_NEWS_MS = 14 * 24 * 60 * 60_000;
-const KEY_PATTERN = /^(?:meters|report|sync|offline|budget|overnight|peak|meter-offline|never-used|usage-pattern|usage-pattern-more):[\w:.,@\-]{1,400}$/u;
+const KEY_PATTERN = /^(?:meters|report|sync|offline|budget|overnight|peak|meter-offline|never-used|usage-pattern|usage-pattern-more|low-voltage):[\w:.,@\-]{1,400}$/u;
 /** Meters back from being quiet are news for three days; other meter alerts stay listed while open or for two weeks. */
 const BACK_NEWS_MS = 3 * 24 * 60 * 60_000;
 const MAX_METER_ALERTS = 10;
@@ -134,8 +135,8 @@ export const readSiteAlerts = (input: {
     .listForBell(input.projectId, audiences, new Date(now - REPORT_NEWS_MS).toISOString(), MAX_METER_ALERTS, new Date(now - BACK_NEWS_MS).toISOString())
     .map((alert): SiteAlertMeter => ({
       key: alert.key, kind: alert.kind, status: alert.status, openedAt: alert.openedAt, ...(alert.resolvedAt ? { resolvedAt: alert.resolvedAt } : {}), details: alert.payload,
-      // Meters sending again are their own news, shown once.
-      readKey: alert.kind === "meter_offline" && alert.status === "resolved" ? `${alert.key}:back` : alert.key,
+      // Meters sending again, and a voltage back to normal, are their own news, shown once.
+      readKey: (alert.kind === "meter_offline" || alert.kind === "low_voltage") && alert.status === "resolved" ? `${alert.key}:back` : alert.key,
     }));
   return { reports, targets, meterAlerts, ...(sync ? { sync } : {}), readKeys: readKeys(input.metadataStore.db, input.userId, input.projectId), hardware: input.includeHardware === true };
 };
