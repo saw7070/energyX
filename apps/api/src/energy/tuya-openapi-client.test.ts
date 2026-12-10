@@ -5,6 +5,7 @@ import {
   createTuyaOpenApiClient,
   parsePhaseVoltage,
   signTuyaRequest,
+  tuyaDeviceFieldNames,
 } from "./tuya-openapi-client.js";
 
 describe("Tuya OpenAPI Source Adapter", () => {
@@ -675,6 +676,11 @@ describe("Tuya OpenAPI Source Adapter", () => {
       { id: "zigbeemeter01", name: "Lift", category: "zndb", online: true, sub: true, gatewayId: "gatewaydev001" },
       { id: "wifimeter0001", name: "Main", category: "zndb", online: true },
     ]);
+    // The field names the list gave stay beside each summary, not in it: a copy carries none.
+    const listed = await client.listDevices();
+    expect(tuyaDeviceFieldNames(listed[1]!)).toEqual(["id", "name", "category", "isOnline", "sub", "gateway_id"]);
+    expect(tuyaDeviceFieldNames({ ...listed[1]! })).toBeUndefined();
+    expect(JSON.stringify(listed)).not.toContain("isOnline");
     expect(await client.listSubDevices!("gatewaydev001")).toEqual(["zigbeemeter01", "zigbeemeter02"]);
     expect(requested.at(-1)).toContain("/v1.0/devices/gatewaydev001/sub-devices");
     await expect(client.listSubDevices!("../other")).rejects.toThrow("ENERGYIQ_TUYA_DEVICE_ID_INVALID");

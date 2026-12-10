@@ -574,6 +574,16 @@ const TUYA_RATE_LIMIT_BACKOFF_MS = 1_000;
 const TUYA_DEVICE_LIST_MAX_PAGES = 50;
 
 /** Only the fields an administrator needs to recognise a device; Tuya also returns its LAN key, which stays here. */
+/**
+ * The names (never the values) of the fields each listed device came with, kept beside the summary rather than in it,
+ * so they stay on the server: a copy of the summary does not carry them. Only for a log line that shows which fields
+ * Tuya's device list gives, such as whether it names a meter's gateway.
+ */
+const deviceFieldNames = new WeakMap<object, readonly string[]>();
+
+/** The field names Tuya's device list gave for this device, if it came from the list. */
+export const tuyaDeviceFieldNames = (device: object): readonly string[] | undefined => deviceFieldNames.get(device);
+
 const parseDeviceSummary = (value: unknown): TuyaDeviceSummary | undefined => {
   if (!isRecord(value) || typeof value.id !== "string" || !/^[A-Za-z0-9]{8,64}$/u.test(value.id)) return undefined;
   const text = (candidate: unknown): string | undefined =>
@@ -583,7 +593,7 @@ const parseDeviceSummary = (value: unknown): TuyaDeviceSummary | undefined => {
   const category = text(value.category);
   const online = value.isOnline ?? value.online ?? value.is_online;
   const gatewayId = value.gateway_id ?? value.gatewayId;
-  return {
+  const summary: TuyaDeviceSummary = {
     id: value.id,
     name,
     ...(productName ? { productName } : {}),
@@ -592,6 +602,8 @@ const parseDeviceSummary = (value: unknown): TuyaDeviceSummary | undefined => {
     ...(typeof value.sub === "boolean" ? { sub: value.sub } : {}),
     ...(typeof gatewayId === "string" && gatewayId !== value.id && /^[A-Za-z0-9]{8,64}$/u.test(gatewayId) ? { gatewayId } : {}),
   };
+  deviceFieldNames.set(summary, Object.keys(value).filter((key) => /^[A-Za-z0-9_]{1,40}$/u.test(key)).slice(0, 60));
+  return summary;
 };
 
 /** An answer every other device of the account would get too (signed out, blocked, refused), or the caller stopping. */
