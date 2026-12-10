@@ -11,7 +11,8 @@
  */
 import type { DatabaseSync } from "node:sqlite";
 
-export type MeterAlertKind = "meter_offline" | "never_used" | "usage_pattern" | "usage_pattern_more";
+/** `low_voltage`: meters whose voltage stayed low, from the live check (energy-voltage-alerts.ts). */
+export type MeterAlertKind = "meter_offline" | "never_used" | "usage_pattern" | "usage_pattern_more" | "low_voltage";
 /** Who hears about it: the people who look after the meters and gateways, or the people who run the site. */
 export type MeterAlertAudience = "hardware" | "operators";
 export type MeterAlertStatus = "open" | "resolved";
@@ -227,9 +228,9 @@ export class MeterAlertStore {
   /**
    * Alerts for the bell, for the given audiences, newest first: every open one, and those resolved since `sinceIso`.
    * Left out before the limit, so they never push a real alert off the list: unusual use only counted in a summary
-   * (suppressed), a summary once resolved, an alert from live readings the daily readings withdrew, and meters quiet
+   * (suppressed), a summary once resolved, an alert from live readings the daily readings withdrew, meters quiet
    * that were not found to come back since `backSinceIso` (no longer watched, filled in on time, or already over at the
-   * site's first check).
+   * site's first check), and a low voltage that ended without being seen back to normal since then.
    */
   listForBell(projectId: string, audiences: readonly MeterAlertAudience[], sinceIso: string, limit = 20, backSinceIso = sinceIso): MeterAlertRecord[] {
     if (!audiences.length) return [];
@@ -241,8 +242,9 @@ export class MeterAlertStore {
         AND NOT (kind = 'usage_pattern_more' AND status = 'resolved')
         AND NOT (kind = 'meter_offline' AND status = 'resolved'
           AND (json_extract(payload_json, '$.back') IS NULL OR ${flag("seeded")} OR resolved_at < ?))
+        AND NOT (kind = 'low_voltage' AND status = 'resolved' AND (json_extract(payload_json, '$.back') IS NULL OR resolved_at < ?))
       ORDER BY updated_at DESC, alert_key LIMIT ?
-    `).all(projectId, ...audiences, sinceIso, backSinceIso, limit) as Array<Record<string, unknown>>;
+    `).all(projectId, ...audiences, sinceIso, backSinceIso, backSinceIso, limit) as Array<Record<string, unknown>>;
     return rows.map(mapAlert);
   }
 

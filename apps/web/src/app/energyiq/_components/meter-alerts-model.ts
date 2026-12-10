@@ -1,7 +1,7 @@
 /**
  * The meter alerts the server keeps (apps/api energy-meter-alerts.ts), as the bell shows them: meters that stopped
- * sending (for the people who look after the hardware), a meter that used power it should never use, and hours of
- * unusual use (for the people who run the site). The server sends only what this reader may see; the wording is the
+ * sending (for the people who look after the hardware), a meter that used power it should never use, hours of
+ * unusual use, and voltage that stayed low (for the people who run the site). The server sends only what this reader may see; the wording is the
  * page's, in the reader's language. Alerts seen within the hour from live readings (`details.live`) say so, with the
  * hour they are about.
  *
@@ -12,7 +12,7 @@ import { configApi, type EnergyProjectAlertsDto } from "../../../lib/config-api"
 import { intlLocale, type EnergyIqLocale, type Translate } from "./energyiq-messages";
 import type { notificationMessages } from "./notification-messages";
 
-export type MeterAlertKind = "meter_offline" | "never_used" | "usage_pattern" | "usage_pattern_more";
+export type MeterAlertKind = "meter_offline" | "never_used" | "usage_pattern" | "usage_pattern_more" | "low_voltage";
 export type MeterAlertDto = {
   key: string;
   /** The key a reader marks read; meters sending again have their own, so that news is shown once. */
@@ -33,16 +33,21 @@ export type MeterAlertSettingsDto = {
   /** Extra addresses for stopped-meter alerts, shown only to the people who may change them. */
   hardwareEmails: string[];
   maxHardwareEmails: number;
+  /** The low-voltage alert: on by default, below 207 V for 10 minutes, over once back to 216 V. */
+  voltageAlerts?: VoltageAlertSettings;
+  voltageAlertDefaults?: VoltageAlertSettings;
+  voltageAlertLimits?: { minVolts: number; maxVolts: number; minMinutes: number; maxMinutes: number };
   canEditPattern: boolean;
   canEditRecipients: boolean;
 };
+export type VoltageAlertSettings = { enabled: boolean; lowVolts: number; clearVolts: number; minutes: number };
 
 export const getMeterAlertSettings = (projectId: string): Promise<MeterAlertSettingsDto> =>
   Promise.resolve().then(() => configApi.meterAlertSettingsRequest<MeterAlertSettingsDto>(projectId));
-export const updateMeterAlertSettings = (projectId: string, body: { patternAlerts?: boolean; hardwareEmails?: string[] }): Promise<MeterAlertSettingsDto> =>
+export const updateMeterAlertSettings = (projectId: string, body: { patternAlerts?: boolean; hardwareEmails?: string[]; voltageAlerts?: Partial<VoltageAlertSettings> }): Promise<MeterAlertSettingsDto> =>
   Promise.resolve().then(() => configApi.meterAlertSettingsRequest<MeterAlertSettingsDto>(projectId, { method: "PUT", body: JSON.stringify(body) }));
 
-export type MeterAlertBellKind = "meter-offline" | "never-used" | "pattern";
+export type MeterAlertBellKind = "meter-offline" | "never-used" | "pattern" | "voltage";
 export type MeterAlertEntry = {
   key: string;
   readKey: string;
@@ -67,6 +72,9 @@ const meters = (value: unknown): OfflineMeter[] => Array.isArray(value)
     return meter && typeof meter.id === "string" && typeof meter.since === "string" ? [{ id: meter.id, name: text(meter.name) || meter.id, since: meter.since }] : [];
   })
   : [];
+
+/** "198 V", to a tenth of a volt at most. */
+const volts = (value: number): string => `${Math.round(value * 10) / 10} V`;
 
 /** The bell's entries for the meter alerts, in the reader's language and the site's time zone (Singapore by default). */
 export function meterAlertEntries(alerts: readonly MeterAlertDto[], input: { t: NotificationTranslate; locale: EnergyIqLocale; projectId: string; timeZone?: string }): MeterAlertEntry[] {
@@ -148,6 +156,32 @@ export function meterAlertEntries(alerts: readonly MeterAlertDto[], input: { t: 
         detail: alert.status === "resolved" && end && details.ongoing === false
           ? t(hours === 1 ? "pattern.detailHourBack" : "pattern.detailBack", { date: day(text(details.start) || at), hours, time: clock(end) })
           : t(hours === 1 ? "pattern.detailHour" : "pattern.detail", { date: day(text(details.start) || at), hours }),
+      }];
+    }
+    if (alert.kind === "low_voltage") {
+      const list = meters(details.meters);
+      if (!list.length) return [];
+      const since = text(details.since) || list[0]!.since;
+      const lowest = volts(number(details.lowestVolts));
+      if (alert.status === "resolved") {
+        const back = text(details.back);
+        if (!back) return [];
+        return [{
+          ...base, tone: "info", kind: "voltage", href: facility, quietMeterIds: [],
+          title: list.length === 1 ? t("voltage.backOne", { name: list[0]!.name }) : t("voltage.backMany", { count: list.length }),
+          detail: t("voltage.back", { since: when(since), when: when(back), volts: lowest }),
+        }];
+      }
+      const gateway = text(details.gateway);
+      const low = volts(number(details.lowVolts) || 207);
+      const minutes = number(details.minutes) || 10;
+      const names = list.slice(0, 4).map((meter) => meter.name).join(", ") + (list.length > 4 ? "…" : "");
+      return [{
+        ...base, tone: "warning", kind: "voltage", href: facility, quietMeterIds: [],
+        title: list.length === 1
+          ? t("voltage.one", { name: list[0]!.name, volts: lowest, when: when(since) })
+          : gateway ? t("voltage.gateway", { count: list.length, gateway, volts: lowest, when: when(since) }) : t("voltage.many", { count: list.length, volts: lowest, when: when(since) }),
+        detail: list.length === 1 ? t("voltage.detail", { low, minutes }) : t("voltage.detailGroup", { names, low, minutes }),
       }];
     }
     if (alert.kind === "usage_pattern_more") {
