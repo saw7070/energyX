@@ -482,14 +482,18 @@ export const configApi = {
   listEnergySavingsChecks(projectId: string): Promise<EnergySavingsChecksDto> {
     return requestEnvelope<EnergySavingsChecksDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/savings-checks`);
   },
-  createEnergySavingsCheck(projectId: string, body: { name: string; changeDate: string; meterIds: string[]; note?: string }): Promise<EnergySavingsChecksDto> {
+  createEnergySavingsCheck(projectId: string, body: { name: string; changeDate: string; meterIds: string[]; note?: string; expectedKwhPerMonth?: number | null }): Promise<EnergySavingsChecksDto> {
     return requestEnvelope<EnergySavingsChecksDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/savings-checks`, { method: "POST", body: JSON.stringify(body) });
   },
-  updateEnergySavingsCheck(projectId: string, checkId: string, body: { name: string; changeDate: string; meterIds: string[]; note?: string }): Promise<EnergySavingsChecksDto> {
+  updateEnergySavingsCheck(projectId: string, checkId: string, body: { name: string; changeDate: string; meterIds: string[]; note?: string; expectedKwhPerMonth?: number | null }): Promise<EnergySavingsChecksDto> {
     return requestEnvelope<EnergySavingsChecksDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/savings-checks/${encodeURIComponent(checkId)}`, { method: "PUT", body: JSON.stringify(body) });
   },
   deleteEnergySavingsCheck(projectId: string, checkId: string): Promise<EnergySavingsChecksDto> {
     return requestEnvelope<EnergySavingsChecksDto>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/savings-checks/${encodeURIComponent(checkId)}`, { method: "DELETE" });
+  },
+  /** Verified savings of the changes recorded on site: "results" for all of them, "<checkId>/result" for one day by day (see site-changes-model.ts). */
+  savingsResultsRequest<T>(projectId: string, path: string): Promise<T> {
+    return requestEnvelope<T>(`/api/v1/energy/projects/${encodeURIComponent(projectId)}/savings-checks/${path}`);
   },
   listEnergyReportSchedules(): Promise<EnergyReportSchedulesDto> {
     return requestEnvelope<EnergyReportSchedulesDto>("/api/v1/energy/report-schedules");

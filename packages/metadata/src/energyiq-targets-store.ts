@@ -86,9 +86,22 @@ export type EnergyIqSavingsCheckRecord = {
   changeDate: string;
   meterIds: string[];
   note?: string;
+  /** What the person recording it expects it to save, in kWh a month; absent when they gave no figure. */
+  expectedKwhPerMonth?: number;
+  /**
+   * The baseline the saving is measured against, as last worked out from the readings (see verified-savings.ts in
+   * @datafoundry/site-report). Kept so the saving can still be shown once the readings before the change are past the
+   * client's reading retention. `key` says which change date and meters it belongs to; editing either drops it.
+   */
+  baseline?: EnergyIqSavingsBaselineSnapshot;
   createdBy?: string;
   createdAt: string;
 };
+
+/** A saved baseline: opaque here, shaped by the code that works savings out. */
+export type EnergyIqSavingsBaselineSnapshot = { key: string; savedAt: string; model: Record<string, unknown> };
+
+export type EnergyIqSavingsCheckInput = { name: unknown; changeDate: unknown; meterIds?: unknown; note?: unknown; expectedKwhPerMonth?: unknown };
 
 export type EnergyIqReportFrequency = "weekly" | "monthly";
 
@@ -229,6 +242,16 @@ export const initializeEnergyIqSavingsChecksSchema = (db: DatabaseSync): void =>
   `);
 };
 
+/**
+ * Migration 0066: what a change is expected to save (kWh a month, optional), and the baseline its verified saving is
+ * measured against. Safe to run twice, and on a database whose table already has both columns.
+ */
+export const migrateEnergyIqSavingsChecksVerification = (db: DatabaseSync): void => {
+  const columns = (db.prepare("PRAGMA table_info(energyiq_savings_checks)").all() as Array<{ name: string }>).map((column) => column.name);
+  if (!columns.includes("expected_kwh_per_month")) db.exec("ALTER TABLE energyiq_savings_checks ADD COLUMN expected_kwh_per_month REAL");
+  if (!columns.includes("baseline_json")) db.exec("ALTER TABLE energyiq_savings_checks ADD COLUMN baseline_json TEXT");
+};
+
 const MAX_SAVINGS_CHECKS_PER_PROJECT = 100;
 
 const MAX_SCHEDULES_PER_WORKSPACE = 50;
@@ -326,25 +349,36 @@ export class EnergyIqTargetsStore {
     return row ? mapSavingsCheck(row) : undefined;
   }
 
-  createSavingsCheck(projectId: string, input: { name: unknown; changeDate: unknown; meterIds?: unknown; note?: unknown }, userId: string, now = new Date()): EnergyIqSavingsCheckRecord {
+  createSavingsCheck(projectId: string, input: EnergyIqSavingsCheckInput, userId: string, now = new Date()): EnergyIqSavingsCheckRecord {
     const count = Number((this.db.prepare("SELECT COUNT(*) AS count FROM energyiq_savings_checks WHERE project_id = ?").get(projectId) as { count: number }).count);
     if (count >= MAX_SAVINGS_CHECKS_PER_PROJECT) throw new Error("ENERGYIQ_SAVINGS_CHECK_LIMIT");
-    const { name, changeDate, meterIds, note } = normalizeSavingsCheck(input, now);
+    const { name, changeDate, meterIds, note, expectedKwhPerMonth } = normalizeSavingsCheck(input, now);
     const id = `savings-check-${randomUUID()}`;
     this.db.prepare(`
-      INSERT INTO energyiq_savings_checks (id, project_id, name, change_date, meter_ids_json, note, created_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, projectId, name, changeDate, JSON.stringify(meterIds), note ?? null, userId, now.toISOString());
+      INSERT INTO energyiq_savings_checks (id, project_id, name, change_date, meter_ids_json, note, expected_kwh_per_month, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, projectId, name, changeDate, JSON.stringify(meterIds), note ?? null, expectedKwhPerMonth ?? null, userId, now.toISOString());
     return this.getSavingsCheck(id)!;
   }
 
-  /** Replaces what was recorded about a change (what, when, which meters, the note); who recorded it and when stay. */
-  updateSavingsCheck(id: string, input: { name: unknown; changeDate: unknown; meterIds?: unknown; note?: unknown }, now = new Date()): EnergyIqSavingsCheckRecord {
-    if (!this.getSavingsCheck(id)) throw new Error("ENERGYIQ_SAVINGS_CHECK_NOT_FOUND");
-    const { name, changeDate, meterIds, note } = normalizeSavingsCheck(input, now);
-    this.db.prepare("UPDATE energyiq_savings_checks SET name = ?, change_date = ?, meter_ids_json = ?, note = ? WHERE id = ?")
-      .run(name, changeDate, JSON.stringify(meterIds), note ?? null, id);
+  /**
+   * Replaces what was recorded about a change (what, when, which meters, the note, the expected saving); who recorded
+   * it and when stay. A new date or a different set of meters needs a new baseline, so the saved one is dropped.
+   */
+  updateSavingsCheck(id: string, input: EnergyIqSavingsCheckInput, now = new Date()): EnergyIqSavingsCheckRecord {
+    const current = this.getSavingsCheck(id);
+    if (!current) throw new Error("ENERGYIQ_SAVINGS_CHECK_NOT_FOUND");
+    const { name, changeDate, meterIds, note, expectedKwhPerMonth } = normalizeSavingsCheck(input, now);
+    const sameBaseline = current.changeDate === changeDate && [...current.meterIds].sort().join("\u0000") === [...meterIds].sort().join("\u0000");
+    this.db.prepare(`UPDATE energyiq_savings_checks SET name = ?, change_date = ?, meter_ids_json = ?, note = ?, expected_kwh_per_month = ?${sameBaseline ? "" : ", baseline_json = NULL"} WHERE id = ?`)
+      // Left out altogether (an older page), the expected saving stays as it was; null or "" clears it.
+      .run(name, changeDate, JSON.stringify(meterIds), note ?? null, (input.expectedKwhPerMonth === undefined ? current.expectedKwhPerMonth : expectedKwhPerMonth) ?? null, id);
     return this.getSavingsCheck(id)!;
+  }
+
+  /** Keeps the baseline a change's saving was last measured against (see EnergyIqSavingsCheckRecord.baseline). */
+  saveSavingsBaseline(id: string, baseline: EnergyIqSavingsBaselineSnapshot): void {
+    this.db.prepare("UPDATE energyiq_savings_checks SET baseline_json = ? WHERE id = ?").run(JSON.stringify(baseline), id);
   }
 
   deleteSavingsCheck(id: string): boolean {
@@ -512,8 +546,14 @@ const mapSchedule = (row: Record<string, unknown>): EnergyIqReportScheduleRecord
 /** A change may be recorded ahead of time (planned work), up to this many days after today. */
 export const SAVINGS_CHECK_MAX_DAYS_AHEAD = 366;
 
-/** What a change needs: a name, a real calendar date no further ahead than a year, any meter ids, and an optional note. */
-const normalizeSavingsCheck = (input: { name: unknown; changeDate: unknown; meterIds?: unknown; note?: unknown }, now: Date) => {
+/** The largest expected saving a change may record, in kWh a month. */
+const MAX_EXPECTED_KWH_PER_MONTH = 10_000_000;
+
+/**
+ * What a change needs: a name, a real calendar date no further ahead than a year, any meter ids, an optional note and
+ * an optional expected saving (a positive number of kWh a month; empty, null or 0 means none).
+ */
+const normalizeSavingsCheck = (input: EnergyIqSavingsCheckInput, now: Date) => {
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 120) : "";
   if (!name) throw new Error("ENERGYIQ_SAVINGS_CHECK_NAME_REQUIRED");
   const changeDate = typeof input.changeDate === "string" ? input.changeDate.trim() : "";
@@ -523,7 +563,11 @@ const normalizeSavingsCheck = (input: { name: unknown; changeDate: unknown; mete
   if (changeDate > latest) throw new Error("ENERGYIQ_SAVINGS_CHECK_DATE_INVALID");
   const meterIds = stringList(input.meterIds ?? [], 200, "ENERGYIQ_SAVINGS_CHECK_METERS_INVALID");
   const note = typeof input.note === "string" && input.note.trim() ? input.note.trim().slice(0, 500) : undefined;
-  return { name, changeDate, meterIds, note };
+  const rawExpected = input.expectedKwhPerMonth;
+  const expected = rawExpected === undefined || rawExpected === null || (typeof rawExpected === "string" && !rawExpected.trim()) ? undefined : Number(rawExpected);
+  if (expected !== undefined && (!Number.isFinite(expected) || expected < 0 || expected > MAX_EXPECTED_KWH_PER_MONTH)) throw new Error("ENERGYIQ_SAVINGS_CHECK_EXPECTED_INVALID");
+  const expectedKwhPerMonth = expected ? Math.round(expected * 10) / 10 : undefined;
+  return { name, changeDate, meterIds, note, expectedKwhPerMonth };
 };
 
 const mapSavingsCheck = (row: Record<string, unknown>): EnergyIqSavingsCheckRecord => ({
@@ -533,9 +577,17 @@ const mapSavingsCheck = (row: Record<string, unknown>): EnergyIqSavingsCheckReco
   changeDate: String(row.change_date),
   meterIds: parseJson<string[]>(row.meter_ids_json) ?? [],
   ...(typeof row.note === "string" && row.note ? { note: row.note } : {}),
+  ...(typeof row.expected_kwh_per_month === "number" && row.expected_kwh_per_month > 0 ? { expectedKwhPerMonth: row.expected_kwh_per_month } : {}),
+  ...(savingsBaseline(row.baseline_json) ? { baseline: savingsBaseline(row.baseline_json)! } : {}),
   ...(typeof row.created_by === "string" ? { createdBy: row.created_by } : {}),
   createdAt: String(row.created_at),
 });
+
+const savingsBaseline = (value: unknown): EnergyIqSavingsBaselineSnapshot | undefined => {
+  const parsed = parseJson<Partial<EnergyIqSavingsBaselineSnapshot>>(value);
+  return parsed && typeof parsed.key === "string" && typeof parsed.savedAt === "string" && parsed.model && typeof parsed.model === "object"
+    ? { key: parsed.key, savedAt: parsed.savedAt, model: parsed.model as Record<string, unknown> } : undefined;
+};
 
 const mapDelivery = (row: Record<string, unknown>): EnergyIqReportDeliveryRecord => ({
   scheduleId: String(row.schedule_id),

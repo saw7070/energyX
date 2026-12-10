@@ -38,4 +38,39 @@
 .group { display:grid; gap:4px; min-width:0; }
 .groupTitle { margin:0; font-weight:600; font-size:13.5px; }
 .groupMeters { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap:4px 14px; padding-left:24px; min-width:0; }
-@media (max-width: 640px) { .panel { padding:16px; } .cardHeader { flex-wrap:wrap; } .groupMeters { padding-left:16px; } }
+.result { display:grid; justify-items:start; gap:6px; padding:10px 12px; border-radius:10px; background:var(--surface-subtle); }
+.result p { margin:0; font-size:14px; font-weight:600; line-height:1.45; overflow-wrap:anywhere; }
+.badge { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap; background:#f1f5f9; color:#334155; box-shadow:inset 0 0 0 1px #e2e8f0; }
+.badge[data-status="saving"] { background:#ecfdf5; color:#047857; box-shadow:inset 0 0 0 1px #a7f3d0; }
+.badge[data-status="increase"] { background:#fffbeb; color:#b45309; box-shadow:inset 0 0 0 1px #fde68a; }
+.badge[data-status="upcoming"] { background:#eff6ff; color:#1d4ed8; box-shadow:inset 0 0 0 1px #bfdbfe; }
+.cardLinks { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; }
+.linkButton { padding:0; border:0; background:none; color:var(--primary); font-size:13.5px; font-weight:600; cursor:pointer; text-align:left; }
+.linkButton:hover { text-decoration:underline; }
+.detail { display:grid; gap:16px; min-width:0; }
+.back { justify-self:start; display:inline-flex; align-items:center; gap:4px; padding:4px 8px 4px 4px; border:1px solid var(--border); border-radius:8px; background:var(--surface); color:var(--foreground); font-size:13px; font-weight:600; }
+.detailHeader { display:flex; flex-wrap:wrap; align-items:flex-start; justify-content:space-between; gap:8px 16px; }
+.detailHeader > div { min-width:0; flex:1 1 20rem; }
+.detailHeader h3 { margin:0; font-size:18px; font-weight:650; overflow-wrap:anywhere; outline:none; }
+.detailHeader p { margin:4px 0 0; color:var(--text-secondary); font-size:13.5px; overflow-wrap:anywhere; }
+.tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap:10px; margin:0; }
+.tile { display:grid; align-content:start; gap:2px; padding:12px 14px; border:1px solid var(--border); border-radius:12px; background:var(--surface); min-width:0; }
+.tile dt { color:var(--text-secondary); font-size:12.5px; font-weight:600; }
+.tile dd { margin:0; font-size:20px; font-weight:650; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.tile dd.tileSub { color:var(--text-secondary); font-size:12.5px; font-weight:500; }
+.summary { margin:0; max-width:75ch; font-size:14.5px; line-height:1.6; }
+.chart { display:grid; gap:8px; margin:0; min-width:0; }
+.chart figcaption { color:var(--text-secondary); font-size:12px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; }
+.chartBox { height:16rem; width:100%; min-width:0; }
+.legend { display:flex; flex-wrap:wrap; gap:6px 16px; margin:0; padding:0; list-style:none; color:var(--text-secondary); font-size:12.5px; }
+.legend li { display:inline-flex; align-items:center; gap:6px; }
+.swatch { display:inline-block; width:14px; height:10px; border-radius:2px; }
+.swatchLine { display:inline-block; width:16px; border-top:2px dashed #0f172a; }
+.tip { padding:8px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface); font-size:12px; line-height:1.5; box-shadow:0 1px 2px rgba(15, 23, 42, .08); }
+.tip p { margin:0; font-variant-numeric:tabular-nums; }
+.tipDate { font-weight:600; }
+.notes { display:grid; gap:4px; margin:0; padding-left:18px; color:var(--text-secondary); font-size:13.5px; line-height:1.5; max-width:75ch; }
+.how { padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle); font-size:13.5px; line-height:1.55; max-width:75ch; }
+.how summary { cursor:pointer; font-weight:600; }
+.how p { margin:8px 0 0; color:var(--text-secondary); }
+@media (max-width: 640px) { .panel { padding:16px; } .cardHeader { flex-wrap:wrap; } .groupMeters { padding-left:16px; } .chartBox { height:13rem; } .tile dd { font-size:18px; } }
