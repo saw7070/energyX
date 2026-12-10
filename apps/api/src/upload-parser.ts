@@ -74,7 +74,7 @@ export const readMultipartUpload = (request: IncomingMessage): Promise<{ fields:
         if (!failed) {
           uploaded = {
             content: Buffer.concat(chunks),
-            filename: decodeMultipartFilename(info.filename),
+            filename: decodeMultipartFilename(info.filename ?? ""),
             mimeType: info.mimeType
           };
         }
@@ -140,7 +140,7 @@ export const readMultipartFiles = (
         if (!failed && size > 0) {
           files.push({
             content: Buffer.concat(chunks),
-            filename: decodeMultipartFilename(info.filename),
+            filename: decodeMultipartFilename(info.filename ?? ""),
             mimeType: info.mimeType
           });
         }
