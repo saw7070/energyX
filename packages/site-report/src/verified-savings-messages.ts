@@ -53,6 +53,7 @@ export const verifiedSavingMessages = defineMessages({
   "note.missingMeters.one": "1 meter this change lists is no longer on the site and is left out.",
   "note.missingMeters.other": "{count} meters this change lists are no longer on the site and are left out.",
   "note.expected": "You expected about {expected} a month. So far it is saving about {actual} a month.",
+  "note.expectedUnclear": "You expected about {expected} a month. So far it looks like about {actual} a month, but it is too early to be sure.",
   "note.overlap.one": "This change shares meters with “{names}”. Their savings overlap, so don't add them together.",
   "note.overlap.other": "This change shares meters with {names}. Their savings overlap, so don't add them together.",
   "method": "We take the {window} days before the change ({from} to {to}) and learn the usual use of {what} on weekdays, on Saturdays, and on Sundays and public holidays, hour by hour. For each full day since, we work out the use to expect without the change, from the kind of day it was, and compare that with the use measured. Days with missing readings are left out, and so is the day of the change. The range comes from how much use moved from day to day before the change.",
@@ -106,6 +107,7 @@ export const verifiedSavingMessages = defineMessages({
     "note.missingMeters.one": "这项改动所列的 1 个电表已不在站点中，未计入。",
     "note.missingMeters.other": "这项改动所列的 {count} 个电表已不在站点中，未计入。",
     "note.expected": "您预计每月节省约 {expected}。目前每月约节省 {actual}。",
+    "note.expectedUnclear": "您预计每月节省约 {expected}。目前看来每月约节省 {actual}，但现在下结论还太早。",
     "note.overlap.one": "这项改动与“{names}”共用电表。两者的节省量有重叠，请不要相加。",
     "note.overlap.other": "这项改动与 {names} 共用电表。它们的节省量有重叠，请不要相加。",
     "method": "我们取改动前的 {window} 天（{from}至{to}），按小时了解{what}在工作日、星期六以及星期日和公共假期的平常用电。对改动后的每个完整日，按当天属于哪类日子，算出没有这项改动时会用多少电，再与实际用电比较。数据缺失的日子不计入，改动当天也不计入。范围来自改动前每天用电的起伏程度。",
@@ -159,6 +161,7 @@ export const verifiedSavingMessages = defineMessages({
     "note.missingMeters.one": "1 meter yang disenaraikan untuk perubahan ini tiada lagi di tapak dan tidak dikira.",
     "note.missingMeters.other": "{count} meter yang disenaraikan untuk perubahan ini tiada lagi di tapak dan tidak dikira.",
     "note.expected": "Anda menjangka kira-kira {expected} sebulan. Setakat ini ia menjimatkan kira-kira {actual} sebulan.",
+    "note.expectedUnclear": "Anda menjangka kira-kira {expected} sebulan. Setakat ini ia kelihatan kira-kira {actual} sebulan, tetapi masih terlalu awal untuk pasti.",
     "note.overlap.one": "Perubahan ini berkongsi meter dengan “{names}”. Penjimatan kedua-duanya bertindih, jadi jangan jumlahkan.",
     "note.overlap.other": "Perubahan ini berkongsi meter dengan {names}. Penjimatannya bertindih, jadi jangan jumlahkan.",
     "method": "Kami ambil {window} hari sebelum perubahan ({from} hingga {to}) dan pelajari penggunaan biasa {what} pada hari bekerja, hari Sabtu, serta hari Ahad dan cuti umum, jam demi jam. Bagi setiap hari penuh sejak itu, kami kira berapa yang akan digunakan tanpa perubahan, mengikut jenis hari, dan bandingkan dengan penggunaan sebenar. Hari yang bacaannya tiada tidak dikira, begitu juga hari perubahan itu sendiri. Julat datang daripada turun naik penggunaan harian sebelum perubahan.",
@@ -259,7 +262,7 @@ export function verifiedSavingNotes(report: VerifiedSavingReport, locale: Energy
   if (report.baseline?.source === "saved") notes.push(t("note.saved"));
   if (report.missingMeterIds.length && report.meterIds.length) notes.push(t(report.missingMeterIds.length === 1 ? "note.missingMeters.one" : "note.missingMeters.other", { count: report.missingMeterIds.length }));
   if (report.expectedKwhPerMonth && report.figures && report.after.days >= SAVINGS_MIN_DAYS_AFTER && (report.status === "saving" || report.status === "unclear")) {
-    notes.push(t("note.expected", { expected: verifiedSavingKwh(report.expectedKwhPerMonth), actual: verifiedSavingKwh(Math.max(0, report.figures.savedKwh) / report.after.days * 30) }));
+    notes.push(t(report.status === "saving" ? "note.expected" : "note.expectedUnclear", { expected: verifiedSavingKwh(report.expectedKwhPerMonth), actual: verifiedSavingKwh(Math.max(0, report.figures.savedKwh) / report.after.days * 30) }));
   }
   if (report.overlaps.length) {
     const names = report.overlaps.map(item => item.title);

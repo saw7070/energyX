@@ -797,13 +797,14 @@ function AheadSection({ story, data }: { story: Story; data: AnalysisData }) {
 
 /**
  * Facility → Savings with a new change filled in from a plan item: its title, its meter when the item is about one,
- * and its lower yearly saving as kWh a month, so its saving is verified once it is done.
+ * and its yearly saving as kWh a month, so its saving is verified once it is done.
  */
 export function recordChangeHref(item: Pick<Story["plan"][number], "id" | "title" | "annualKwh" | "provenKwh">, data: AnalysisData): string {
   const known = new Set([...data.current.project.meters, ...data.current.spaces.flatMap(space => space.meters)].map(meter => meter.id));
   const id = item.id.replace(/^(off|check)-/u, "");
   const meters = id !== item.id && known.has(id) ? [id] : [];
-  const yearly = item.provenKwh ?? item.annualKwh;
+  // The action's own figure (e.g. switched off after hours): the lower one can be close to nothing for equipment that already idles low.
+  const yearly = item.annualKwh ?? item.provenKwh;
   return `/energyiq/project-configuration?${new URLSearchParams({
     projectId: data.projectId, tab: "savings", record: "1", name: item.title,
     ...(meters.length ? { meters: meters.join(",") } : {}), ...(yearly && yearly > 0 ? { expected: String(Math.round(yearly / 12)) } : {}),

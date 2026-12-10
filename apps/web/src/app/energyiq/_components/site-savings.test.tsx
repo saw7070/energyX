@@ -6,7 +6,7 @@ import type { AnalysisData } from "@datafoundry/site-report";
 import { recordChangeHref } from "./analysis-story";
 import { SiteSavingsView } from "./site-savings";
 import { siteSavingsMessages } from "./site-savings-messages";
-import type { VerifiedSavingReport } from "@datafoundry/site-report";
+import { verifiedSavingNotes, type VerifiedSavingReport } from "@datafoundry/site-report";
 import { affectedParts, changeInput, changeProblems, draftFor, draftFromPrefill, pickerFrom, prefillFromSearch, type SavingResultDto, type SiteChangesDto } from "./site-changes-model";
 
 beforeEach(() => {
@@ -200,12 +200,12 @@ describe("Facility → Savings: changes made on site", () => {
     await reader.unmount();
   });
 
-  it("links a savings plan item to a new change filled in with its meter and its lower saving a month", () => {
+  it("links a savings plan item to a new change filled in with its meter and its saving a month", () => {
     const analysis = { projectId: "sktc", current: { project: { meters: [] }, spaces: [{ meters: [{ id: "e1" }] }] } } as unknown as AnalysisData;
     const href = recordChangeHref({ id: "off-e1", title: "Switch off 264E corridor lights", annualKwh: 2400, provenKwh: 1200 }, analysis);
     const params = new URL(href, "https://example.test").searchParams;
     expect(params.get("tab")).toBe("savings");
-    expect(prefillFromSearch(params)).toEqual({ name: "Switch off 264E corridor lights", meterIds: ["e1"], expectedKwhPerMonth: 100 });
+    expect(prefillFromSearch(params)).toEqual({ name: "Switch off 264E corridor lights", meterIds: ["e1"], expectedKwhPerMonth: 200 });
     // An item about several meters, or about the whole site, starts as the whole site.
     expect(prefillFromSearch(new URL(recordChangeHref({ id: "off-others", title: "Switch off 3 more", annualKwh: null, provenKwh: null }, analysis), "https://example.test").searchParams)).toEqual({ name: "Switch off 3 more" });
   });
@@ -244,5 +244,14 @@ describe("Facility → Savings: changes made on site", () => {
         expect(placeholders(siteSavingsMessages[locale][key]), `${key} (${locale})`).toEqual(placeholders(siteSavingsMessages.en[key]));
       }
     }
+  });
+});
+
+describe("verified saving notes", () => {
+  it("does not claim a saving against the user's own estimate while it is too early to tell", () => {
+    expect(verifiedSavingNotes({ ...ledSaving, status: "saving" })).toContain("You expected about 800 kWh a month. So far it is saving about 900 kWh a month.");
+    const unclear = verifiedSavingNotes({ ...ledSaving, status: "unclear" });
+    expect(unclear).toContain("You expected about 800 kWh a month. So far it looks like about 900 kWh a month, but it is too early to be sure.");
+    expect(unclear.join(" ")).not.toContain("So far it is saving");
   });
 });
