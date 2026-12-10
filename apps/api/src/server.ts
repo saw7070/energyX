@@ -225,6 +225,7 @@ import { createTuyaOpenApiClientFor, createTuyaOpenApiClientFromEnv, type TuyaOp
 import { createEnergyLiveHourAlerts } from "./energy/energy-live-hour-alerts.js";
 import { createEnergyLiveReadingsPoller } from "./energy/energy-live-readings.js";
 import { createEnergyLiveTelegramAlerts } from "./energy/energy-telegram-alerts.js";
+import { createEnergyVoltageAlerts } from "./energy/energy-voltage-alerts.js";
 import { createEnergyReadingRetentionJob } from "./energy/energy-reading-retention.js";
 import type { EnergyTuyaPostMaterialization } from "./energy/energy-tuya-sync-runner.js";
 import { createEnergyAlertEmailer } from "./energy/energy-alert-emails.js";
@@ -1496,13 +1497,19 @@ export const createServer = async (options: CreateServerOptions = {}): Promise<S
   const liveHourAlerts = createEnergyLiveHourAlerts({ metadataStore });
   // Telegram, when TELEGRAM_BOT_TOKEN is set: meters offline (to the operations chat) and demand near its limit.
   const liveTelegramAlerts = createEnergyLiveTelegramAlerts({ metadataStore });
+  // Voltage that stays low, from the voltage each live check reads with the energy (no extra Tuya call); off with
+  // ENERGYIQ_VOLTAGE_ALERTS_ENABLED=false.
+  const voltageAlerts = createEnergyVoltageAlerts({ metadataStore });
   const liveReadingsPoller = createEnergyLiveReadingsPoller({
     metadataStore,
     readLatestEnergy: ({ credentials, ...readInput }) => liveReadingClient(credentials).readLatestEnergy(readInput),
     // Which meters are online, for an alert within the hour when one goes offline.
     listDevices: ({ credentials, signal }) => liveReadingClient(credentials).listDevices(signal ? { signal } : {}),
+    // Which gateway each meter is behind, about once a day, so offline alerts can name it.
+    listSubDevices: async ({ credentials, gatewayId, signal }) => (await liveReadingClient(credentials).listSubDevices?.(gatewayId, signal)) ?? [],
     afterPoll: async (projectId) => {
       await liveHourAlerts.check(projectId);
+      await voltageAlerts.check(projectId);
       await liveTelegramAlerts.check(projectId);
     },
   });

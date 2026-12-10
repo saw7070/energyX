@@ -52,6 +52,7 @@ import {
   type OfflineGroup,
 } from "./energy-meter-alert-rules.js";
 import { MeterAlertStore, type MeterAlertAudience, type MeterAlertKind, type MeterAlertRecord } from "./energy-meter-alert-store.js";
+import { readMeterGateways, type MeterGateway } from "./energy-meter-gateways.js";
 import { buildEnergyProjectInformation } from "./energy-project-information.js";
 import { withEnergyProjectPublicationReadLock } from "./energy-project-materialization.js";
 import { resolveEnergyPublishedMeterPoints } from "./energy-query-context.js";
@@ -64,6 +65,7 @@ import {
   openInEnergyX,
   queueTelegramMessages,
   sendTelegramMessages,
+  splitByGateway,
   telegramChatsSet,
   telegramText,
   type QuietMeter,
@@ -789,7 +791,11 @@ export function meterAlertEmail(input: { site: string; timezone: string; alert: 
  * and someone should check on site (`watchedMeters`, the meters that could stop, tells when it is all of them); meters
  * sending again likewise. Everything else goes to the alerts chat, shortened from its email.
  */
-export function meterAlertTelegrams(input: { changes: MeterAlertChanges; site: string; timezone: string; projectId: string; publicBaseUrl?: string; watchedMeters?: number }): TelegramMessage[] {
+export function meterAlertTelegrams(input: {
+  changes: MeterAlertChanges; site: string; timezone: string; projectId: string; publicBaseUrl?: string; watchedMeters?: number;
+  /** The gateway each meter is behind, when known (energy-meter-gateways.ts): meters that stopped are grouped by it. */
+  gateways?: ReadonlyMap<string, MeterGateway>;
+}): TelegramMessage[] {
   const { site, timezone } = input;
   const facility = openInEnergyX(input.publicBaseUrl, "/energyiq/project-configuration", { projectId: input.projectId, tab: "availability" });
   const analysis = openInEnergyX(input.publicBaseUrl, "/energyiq/analysis", { projectId: input.projectId });
@@ -809,14 +815,25 @@ export function meterAlertTelegrams(input: { changes: MeterAlertChanges; site: s
     if (email) messages.push({ key: `meter:${email.key}`, role: "alerts", text: telegramText(email, alert.payload.live === true ? LIVE_TELEGRAM_NOTE : undefined) });
   }
   const unique = (meters: QuietMeter[]) => [...new Map(meters.map((meter) => [meter.id, meter])).values()];
+  const gateways = input.gateways ?? new Map<string, MeterGateway>();
   for (const group of clusterByTime(stopped, (item) => item.since)) {
     const meters = unique(group.flatMap((item) => item.meters));
     const everyMeter = input.watchedMeters !== undefined && meters.length > 1 && meters.length >= input.watchedMeters;
-    messages.push({
-      key: `meter-offline:${shortId(group.map((item) => item.key).sort().join(","))}`,
-      role: "operations",
-      text: offlineTelegramText({ site, timezone, meters, everyMeter, live: false, link: facility }),
-    });
+    const groupKey = group.map((item) => item.key).sort().join(",");
+    const splits = splitByGateway(meters, (meter) => gateways.get(meter.id));
+    for (const split of splits) {
+      const stoppedIds = new Set(split.items.map((meter) => meter.id));
+      // The gateway looks down when every meter behind it has stopped.
+      const allDown = split.gateway ? [...gateways].every(([id, gateway]) => gateway.key !== split.gateway!.key || stoppedIds.has(id)) : false;
+      messages.push({
+        key: `meter-offline:${shortId(splits.length > 1 ? `${groupKey}:${split.gateway?.key ?? "unknown"}` : groupKey)}`,
+        role: "operations",
+        text: offlineTelegramText({
+          site, timezone, meters: split.items, everyMeter, live: false, link: facility,
+          ...(split.gateway ? { gateway: { ...(split.gateway.name ? { name: split.gateway.name } : {}), allDown } } : {}),
+        }),
+      });
+    }
   }
   const backs = input.changes.resolved.flatMap((alert) => {
     if (alert.kind !== "meter_offline" || quiet(alert) || typeof alert.payload.back !== "string") return [];
@@ -901,6 +918,7 @@ export async function runMeterAlerts(input: {
             db: input.metadataStore.db, projectId: input.projectId, now: input.now,
             messages: meterAlertTelegrams({
               changes: found, site: project.name, timezone: readings.timezone, projectId: input.projectId, watchedMeters: watchedMeterCount(readings.meters),
+              gateways: readMeterGateways(input.metadataStore.db, input.projectId),
               ...(input.publicBaseUrl ? { publicBaseUrl: input.publicBaseUrl } : {}),
             }),
           });

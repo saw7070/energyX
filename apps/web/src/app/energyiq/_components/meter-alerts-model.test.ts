@@ -118,6 +118,33 @@ describe("Meter alerts in the bell", () => {
     expect(show("ms").map((entry) => entry.title)).toEqual(["SKTC menggunakan 6.0 kW pada 10–11 PTG (biasanya 4.0 kW)", "SKTC hanya menggunakan 2.0 kW pada 10–11 PTG (biasanya 4.0 kW)"]);
   });
 
+  it("words a low voltage, by its gateway when known, and the voltage back to normal, in every language", () => {
+    const meters = [
+      { id: "l1", name: "264F L1", since: "2026-12-10T13:40:00.000Z", lowestVolts: 198, phase: "B" },
+      { id: "l2", name: "264F L2", since: "2026-12-10T13:45:00.000Z", lowestVolts: 203 },
+      { id: "lobby", name: "264F lift lobby", since: "2026-12-10T13:40:00.000Z", lowestVolts: 205 },
+    ];
+    const low: MeterAlertDto = {
+      key: "low-voltage:g1:20261210T2140", readKey: "low-voltage:g1:20261210T2140", kind: "low_voltage", status: "open", openedAt: "2026-12-10T14:00:00.000Z",
+      details: { meters, since: "2026-12-10T13:40:00.000Z", lowestVolts: 198, phase: "B", gateway: "Gateway 264F board", lowVolts: 207, clearVolts: 216, minutes: 10, ongoing: true },
+    };
+    const one: MeterAlertDto = { ...low, key: "low-voltage:m:1", readKey: "low-voltage:m:1", details: { ...low.details, meters: meters.slice(0, 1), gateway: undefined } };
+    const back: MeterAlertDto = { ...low, readKey: `${low.key}:back`, status: "resolved", resolvedAt: "2026-12-10T15:00:00.000Z", details: { ...low.details, back: "2026-12-10T14:55:00.000Z", ongoing: false } };
+    const show = (locale: EnergyIqLocale) => meterAlertEntries([low, one, back, { ...back, details: { ...back.details, back: undefined, cleared: true } }], { t: translatorFor(notificationMessages, locale), locale, projectId: "sktc" });
+    const [group, single, over, ...rest] = show("en");
+    expect(group).toMatchObject({
+      tone: "warning", kind: "voltage", quietMeterIds: [], href: "/energyiq/project-configuration?projectId=sktc&tab=availability",
+      title: "Voltage low on 3 meters behind Gateway 264F board: lowest 198 V since 10 Dec, 9:40 pm",
+      detail: "264F L1, 264F L2, 264F lift lobby. Below 207 V for 10 minutes or more (normal is about 230 V). Worth asking your electrician to check the supply.",
+    });
+    expect(single).toMatchObject({ title: "Voltage low on 264F L1: lowest 198 V since 10 Dec, 9:40 pm", detail: "Below 207 V for 10 minutes or more (normal is about 230 V). Worth asking your electrician to check the supply." });
+    expect(over).toMatchObject({ tone: "info", kind: "voltage", at: back.resolvedAt, title: "Voltage back to normal on 3 meters", detail: "Low from 10 Dec, 9:40 pm to 10 Dec, 10:55 pm (lowest 198 V)." });
+    // Let go without coming back to normal (its meters went quiet): nothing to tell.
+    expect(rest).toEqual([]);
+    expect(show("zh-Hans")[0]!.title).toMatch(/^Gateway 264F board 后面的 3 个电表电压偏低：自 .+ 起最低 198 V$/);
+    expect(show("ms")[0]!.title).toMatch(/^Voltan rendah pada 3 meter melalui Gateway 264F board: paling rendah 198 V sejak .+$/);
+  });
+
   it("lists an open stopped-sending alert's meters so they are not shown again as stopped, and skips what it cannot read", () => {
     const open: MeterAlertDto = { ...gateway, readKey: gateway.key, status: "open", details: { ...gateway.details, back: undefined } };
     const [entry] = meterAlertEntries([open, { ...fan, details: {} as Record<string, unknown>, kind: "meter_offline" }], { t: translatorFor(notificationMessages, "en"), locale: "en", projectId: "sktc" });

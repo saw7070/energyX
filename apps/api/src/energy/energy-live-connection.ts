@@ -25,6 +25,8 @@ import {
 } from "./energy-tuya-connector.js";
 import { readEnergyTuyaArtifact } from "./energy-tuya-import.js";
 import { readOfflineSince } from "./energy-live-status.js";
+import { readLatestVoltages } from "./energy-live-voltage.js";
+import { isTuyaGateway, liveDeviceRef, readMeterGateways } from "./energy-meter-gateways.js";
 import {
   createTuyaOpenApiClientFromEnv,
   type TuyaCredentials,
@@ -36,6 +38,8 @@ import {
  * Live connection: an administrator connects a Project's meters to Tuya from the app. The browser only ever sees
  * device names and opaque references; the account key and device ids stay on the server.
  */
+export { isTuyaGateway, liveDeviceRef };
+
 export type LiveConnectionDependencies = {
   metadataStore: MetadataStore;
   createClient: (credentials: TuyaCredentials) => TuyaOpenApiClient;
@@ -55,6 +59,13 @@ export type LiveConnectionMeter = {
   offWithLights?: true;
   /** Since when the 15-minute live check has seen its device offline. */
   offlineSince?: string;
+  /**
+   * Its voltage at the latest live check (within the last 45 minutes), per phase, phase A first; null for a phase that
+   * gave none. Absent when the meter gives no voltage.
+   */
+  voltage?: { volts: Array<number | null>; readAt: string };
+  /** The name of the Tuya gateway it is behind, when known. Its device ID never leaves the server. */
+  gatewayName?: string;
 };
 
 export type LiveConnectionReadModel = {
@@ -109,9 +120,6 @@ export type LiveConnectionCheck = {
 const SECRET_SCOPE_WORKSPACE_ID = "energyiq-live-connectors";
 const CREDENTIAL_PATTERN = /^[A-Za-z0-9]{8,128}$/u;
 
-export const liveDeviceRef = (projectId: string, deviceId: string): string =>
-  createHash("sha256").update(`energyiq-live:${projectId}:${deviceId}`).digest("hex").slice(0, 24);
-
 export const readLiveConnection = (
   dependencies: LiveConnectionDependencies,
   projectId: string,
@@ -125,6 +133,8 @@ export const readLiveConnection = (
   const rows = publishedMeterRows(metadataStore, projectId);
   const serverBindings = managedByServer ? environmentBindings(dependencies, projectId) : new Map<string, string>();
   const offlineSince = readOfflineSince({ db: metadataStore.db, projectId });
+  const voltages = readLatestVoltages({ db: metadataStore.db, projectId });
+  const gateways = readMeterGateways(metadataStore.db, projectId);
   const meters: LiveConnectionMeter[] = (rows ?? []).map((row) => {
     const binding = connection?.bindings[row.id];
     const serverDeviceId = serverBindings.get(row.id);
@@ -137,6 +147,9 @@ export const readLiveConnection = (
       ...(serverDeviceId ? { device: { ref: liveDeviceRef(projectId, serverDeviceId), name: "" } } : {}),
       ...(row.presentation?.off_with_lights ? { offWithLights: true as const } : {}),
       ...(offlineSince.has(row.id) ? { offlineSince: offlineSince.get(row.id)! } : {}),
+      // Not while it is offline: the value the cloud holds is from before.
+      ...(voltages.has(row.id) && !offlineSince.has(row.id) ? { voltage: { volts: voltages.get(row.id)!.volts, readAt: voltages.get(row.id)!.readAt } } : {}),
+      ...(gateways.get(row.id)?.name ? { gatewayName: gateways.get(row.id)!.name! } : {}),
     };
   });
   const matchedCount = meters.filter((meter) => meter.device).length;
@@ -1112,7 +1125,3 @@ const accessIdHint = (accessId: string): string =>
 
 const nowIso = (dependencies: LiveConnectionDependencies): string =>
   new Date((dependencies.now ?? Date.now)()).toISOString();
-
-/** Tuya's Zigbee gateway categories ("wg2" and the older "wg"), or a device whose product calls itself a gateway. */
-export const isTuyaGateway = (device: { category?: string; productName?: string; name: string }): boolean =>
-  device.category === "wg2" || device.category === "wg" || /gateway|网关/iu.test(device.productName ?? "");

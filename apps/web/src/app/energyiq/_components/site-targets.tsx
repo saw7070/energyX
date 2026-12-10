@@ -7,7 +7,7 @@ import { useEnergyIqLocale, useMessages } from "./energyiq-locale";
 import { intlLocale } from "./energyiq-messages";
 import { friendlyErrorMessage } from "./friendly-error";
 import { EnergyIcon, type EnergyIconName } from "./icons";
-import { getMeterAlertSettings, updateMeterAlertSettings, type MeterAlertSettingsDto } from "./meter-alerts-model";
+import { getMeterAlertSettings, updateMeterAlertSettings, type MeterAlertSettingsDto, type VoltageAlertSettings } from "./meter-alerts-model";
 import { withCurrency } from "./money";
 import { siteTargetsMessages } from "./site-targets-messages";
 import styles from "./site-targets.module.css";
@@ -88,6 +88,7 @@ export function SiteTargetsView({ targets, busy, error, notice, onSave }: {
         <PeakCard targets={targets} busy={busy} onSave={onSave} />
         <AlertsCard targets={targets} busy={busy} onSave={onSave} />
         <PatternCard projectId={targets.projectId} />
+        <VoltageCard key={targets.projectId} projectId={targets.projectId} />
         <TelegramAlertsCard projectId={targets.projectId} />
       </div>
     </section>
@@ -436,6 +437,89 @@ export function PatternCard({ projectId }: { projectId: string }) {
       {failed && <p role="alert" className={`${styles.callout} ${styles.calloutWarn}`}><EnergyIcon name="alert" className="h-4 w-4 shrink-0" />{t("patternLoadFailed")}</p>}
       {settings && !enabled && <p className={`${styles.callout} ${styles.calloutOff}`}>{t("patternPaused")}</p>}
       <small className={styles.hint}>{t("neverUsedHint")}</small>
+    </Card>
+  );
+}
+
+const VOLTAGE_LIMITS = { minVolts: 150, maxVolts: 250, minMinutes: 5, maxMinutes: 180 };
+
+/**
+ * The low-voltage alert (apps/api energy-voltage-alerts.ts): its switch, the level it raises below, the level that
+ * counts as back to normal, and how long the voltage must stay low. Shown once the server says it has the alert.
+ */
+export function VoltageCard({ projectId }: { projectId: string }) {
+  const t = useMessages(siteTargetsMessages);
+  const [loaded, setLoaded] = useState<{ projectId: string; settings: MeterAlertSettingsDto | null; failed: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [draft, setDraft] = useState<{ low: string; clear: string; minutes: string } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    getMeterAlertSettings(projectId)
+      .then((value) => { if (alive) setLoaded({ projectId, settings: value, failed: false }); })
+      .catch(() => { if (alive) setLoaded({ projectId, settings: null, failed: true }); });
+    return () => { alive = false; };
+  }, [projectId]);
+  const current = loaded?.projectId === projectId ? loaded : null;
+  const settings = current?.settings ?? null;
+  const voltage = settings?.voltageAlerts;
+  if (current && !current.failed && !voltage) return null;
+  const limits = settings?.voltageAlertLimits ?? VOLTAGE_LIMITS;
+  const save = async (body: Partial<VoltageAlertSettings>) => {
+    setBusy(true);
+    try {
+      setLoaded({ projectId, settings: await updateMeterAlertSettings(projectId, { voltageAlerts: body }), failed: false });
+      setDraft(null);
+    } catch {
+      setLoaded({ projectId, settings, failed: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const next = draft ? { lowVolts: Number(draft.low), clearVolts: Number(draft.clear), minutes: Number(draft.minutes) } : null;
+  const inRange = (value: number) => draft !== null && Number.isFinite(value) && value >= limits.minVolts && value <= limits.maxVolts;
+  const valid = Boolean(next && draft!.low.trim() && draft!.clear.trim() && inRange(next.lowVolts) && inRange(next.clearVolts) && next.clearVolts > next.lowVolts
+    && Number.isInteger(next.minutes) && next.minutes >= limits.minMinutes && next.minutes <= limits.maxMinutes);
+  const action = voltage && (
+    <button type="button" role="switch" aria-checked={voltage.enabled} aria-label={t("voltageSwitch")} className={styles.switch} disabled={!settings!.canEditPattern || busy} onClick={() => void save({ enabled: !voltage.enabled })}>
+      <span />
+    </button>
+  );
+  const subtitle = voltage ? (voltage.enabled ? t("voltageSubtitle", { low: voltage.lowVolts, minutes: voltage.minutes }) : t("patternOff")) : undefined;
+  return (
+    <Card icon="bolt" tone="amber" title={t("voltageTitle")} subtitle={subtitle} action={action}>
+      <p className={styles.quiet}>{t("voltageBody")}</p>
+      {current?.failed && <p role="alert" className={`${styles.callout} ${styles.calloutWarn}`}><EnergyIcon name="alert" className="h-4 w-4 shrink-0" />{t("patternLoadFailed")}</p>}
+      {voltage && !voltage.enabled && <p className={`${styles.callout} ${styles.calloutOff}`}>{t("voltagePaused")}</p>}
+      {voltage && voltage.enabled && (draft ? (
+        <form className={styles.form} noValidate onSubmit={(event) => { event.preventDefault(); if (valid && next) void save(next); }}>
+          <div className={styles.addRow}>
+            <label className={styles.field}><span>{t("voltageLowLabel")}</span>
+              <span className={styles.money}><input inputMode="decimal" autoFocus value={draft.low} onChange={(event) => setDraft({ ...draft, low: event.target.value })} aria-label={t("voltageLowLabel")} /><b className={styles.suffix}>V</b></span>
+            </label>
+            <label className={styles.field}><span>{t("voltageClearLabel")}</span>
+              <span className={styles.money}><input inputMode="decimal" value={draft.clear} onChange={(event) => setDraft({ ...draft, clear: event.target.value })} aria-label={t("voltageClearLabel")} /><b className={styles.suffix}>V</b></span>
+            </label>
+            <label className={styles.field}><span>{t("voltageMinutesLabel")}</span>
+              <span className={styles.money}><input inputMode="numeric" value={draft.minutes} onChange={(event) => setDraft({ ...draft, minutes: event.target.value })} aria-label={t("voltageMinutesLabel")} /><b className={styles.suffix}>{t("voltageMinutesSuffix")}</b></span>
+            </label>
+          </div>
+          {!valid && <small role="alert" className={styles.badText}>{t("voltageInvalid", { min: limits.minVolts, max: limits.maxVolts, minMinutes: limits.minMinutes, maxMinutes: limits.maxMinutes })}</small>}
+          <div className={styles.actions}>
+            <button type="button" className={styles.secondary} onClick={() => setDraft(null)}>{t("cancel")}</button>
+            <button type="submit" className={styles.primary} disabled={busy || !valid}>{t("save")}</button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <p className={styles.quiet}>{t("voltageLevels", { low: voltage.lowVolts, clear: voltage.clearVolts, minutes: voltage.minutes })}</p>
+          {settings!.canEditPattern && (
+            <div className={styles.actions}>
+              <button type="button" className={styles.secondary} onClick={() => setDraft({ low: String(voltage.lowVolts), clear: String(voltage.clearVolts), minutes: String(voltage.minutes) })}>{t("edit")}</button>
+            </div>
+          )}
+        </>
+      ))}
+      <small className={styles.hint}>{t("voltageHint")}</small>
     </Card>
   );
 }

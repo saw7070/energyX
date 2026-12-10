@@ -14,13 +14,13 @@ import { notificationMessages } from "./notification-messages";
 
 type Notice = { actionId: string; title: string; runId: string };
 
-export type BellKind = "overnight" | "budget" | "peak" | "meters" | "sync" | "report" | "action" | "meter-offline" | "never-used" | "pattern";
+export type BellKind = "overnight" | "budget" | "peak" | "meters" | "sync" | "report" | "action" | "meter-offline" | "never-used" | "pattern" | "voltage";
 export type BellEntry = { key: string; tone: "warning" | "info"; kind: BellKind; title: string; detail: string; href: string; at?: string; readKey?: string; runId?: string };
 
 /** The icon and colour each kind of alert gets in the list, so a reader can tell them apart at a glance. */
 const KIND_ICON: Record<BellKind, Parameters<typeof EnergyIcon>[0]["name"]> = {
   overnight: "alert", budget: "dollar", peak: "bolt", meters: "meter-off", sync: "alert", report: "document", action: "spark",
-  "meter-offline": "meter-off", "never-used": "alert", pattern: "bolt",
+  "meter-offline": "meter-off", "never-used": "alert", pattern: "bolt", voltage: "bolt",
 };
 
 /** "Today, 6:05 am", "Yesterday, 11:00 pm", "Wednesday, 4:15 pm" within a week, then "8 Oct, 4:15 pm". Singapore time. */
