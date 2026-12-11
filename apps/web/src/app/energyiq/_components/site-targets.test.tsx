@@ -138,3 +138,52 @@ it("switches unusual hourly use alerts off and on for the site, kept apart from 
   expect(onSave).not.toHaveBeenCalled();
   await act(async () => root.unmount());
 });
+
+it("sets the low-voltage levels for the site, refuses levels that make no sense, and is hidden by a server without the alert", async () => {
+  let saved = { enabled: true, lowVolts: 207, clearVolts: 216, minutes: 10 };
+  vi.mocked(configApi.meterAlertSettingsRequest).mockImplementation(async (_projectId, init) => {
+    if (init?.method === "PUT") saved = { ...saved, ...JSON.parse(String(init.body)).voltageAlerts };
+    return { ...meterAlertSettings, voltageAlerts: saved, voltageAlertLimits: { minVolts: 150, maxVolts: 250, minMinutes: 5, maxMinutes: 180 } } as never;
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<SiteTargetsView targets={targets} busy={false} error={null} notice={null} onSave={vi.fn()} />));
+  await act(async () => undefined);
+  const card = () => Array.from(host.querySelectorAll("section section")).find(candidate => candidate.textContent?.includes("Low voltage"))!;
+  expect(card().textContent).toContain("Below 207 V for 10 min");
+  expect(card().textContent).toContain("Alert when it stays below 207 V for 10 minutes or more. Back to normal at 216 V.");
+
+  await act(async () => (Array.from(card().querySelectorAll("button")).find(button => button.textContent === "Edit") as HTMLButtonElement).click());
+  const input = (label: string) => card().querySelector(`input[aria-label="${label}"]`) as HTMLInputElement;
+  const type = async (element: HTMLInputElement, value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(element, value);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const save = () => Array.from(card().querySelectorAll("button")).find(button => button.textContent === "Save") as HTMLButtonElement;
+  await type(input("Alert below"), "220");
+  expect(save().disabled).toBe(true);
+  expect(card().textContent).toContain("with \"Back to normal at\" above \"Alert below\"");
+  await type(input("Alert below"), "200");
+  await type(input("For at least"), "20");
+  expect(save().disabled).toBe(false);
+  await act(async () => save().click());
+  await act(async () => undefined);
+  expect(configApi.meterAlertSettingsRequest).toHaveBeenLastCalledWith("kl", { method: "PUT", body: JSON.stringify({ voltageAlerts: { lowVolts: 200, clearVolts: 216, minutes: 20 } }) });
+  expect(card().textContent).toContain("Below 200 V for 20 min");
+
+  const toggle = card().querySelector('button[role="switch"]') as HTMLButtonElement;
+  await act(async () => toggle.click());
+  await act(async () => undefined);
+  expect(configApi.meterAlertSettingsRequest).toHaveBeenLastCalledWith("kl", { method: "PUT", body: JSON.stringify({ voltageAlerts: { enabled: false } }) });
+  expect(card().textContent).toContain("Low voltage alerts are off for this site.");
+  await act(async () => root.unmount());
+
+  // A server without the alert sends no voltage settings: no card.
+  vi.mocked(configApi.meterAlertSettingsRequest).mockResolvedValue(meterAlertSettings as never);
+  const again = createRoot(host);
+  await act(async () => again.render(<SiteTargetsView targets={targets} busy={false} error={null} notice={null} onSave={vi.fn()} />));
+  await act(async () => undefined);
+  expect(host.textContent).not.toContain("Low voltage");
+  await act(async () => again.unmount());
+});

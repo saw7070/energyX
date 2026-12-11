@@ -223,6 +223,11 @@ export function EnergyIqAccessProvider({ children }: { children: ReactNode }) {
   );
 }
 
+/** The access context where the page has one, or null (a component shown on its own, as in tests). */
+export function useOptionalEnergyIqAccess(): EnergyIqAccessValue | null {
+  return useContext(EnergyIqAccessContext);
+}
+
 export function useEnergyIqAccess(): EnergyIqAccessValue {
   const value = useContext(EnergyIqAccessContext);
   if (!value) {

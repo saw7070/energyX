@@ -29,6 +29,7 @@ import { applyMeterTypes } from "./meter-type-review-model";
 import { meterTypeReviewMessages } from "./meter-type-review-messages";
 import { useEnergyIqLocale, useMessages } from "./energyiq-locale";
 import { SiteSavings } from "./site-savings";
+import type { ChangePrefill } from "./site-changes-model";
 import { SiteBilling } from "./site-billing";
 import { SiteTargets } from "./site-targets";
 import { projectConfigurationMessages } from "./project-configuration-messages";
@@ -41,7 +42,7 @@ const siteDate = (value: string, timezone?: string) => {
   return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat("en-GB", { timeZone: timezone || "Asia/Singapore", day: "numeric", month: "short", year: "numeric" }).format(date).replace("Sept", "Sep");
 };
 
-export function ProjectConfigurationView({ setup, notes, policies, projectId, onPolicyChange, canEditPolicies = false, canEditSetup = false, canEditNotes = canEditPolicies, canSetCountry = false, advisorEdit, readOnly = false, initialTab, initialMeter, onTabChange }: { readOnly?: boolean; canSetCountry?: boolean; canEditNotes?: boolean; advisorEdit?: boolean; initialTab?: string; initialMeter?: string | undefined; onTabChange?: (tab: string, extra?: Record<string, string>) => void; onPolicyChange?: () => void; projectId?: string; setup: EnergyProjectSetupDto; notes: string; policies: EnergyOperationalPolicyConfigurationDto | null; canEditPolicies?: boolean; canEditSetup?: boolean }) {
+export function ProjectConfigurationView({ setup, notes, policies, projectId, onPolicyChange, canEditPolicies = false, canEditSetup = false, canEditNotes = canEditPolicies, canSetCountry = false, advisorEdit, readOnly = false, initialTab, initialMeter, onTabChange, savingsPrefill, onSavingsPrefillUsed }: { readOnly?: boolean; canSetCountry?: boolean; canEditNotes?: boolean; advisorEdit?: boolean; initialTab?: string; initialMeter?: string | undefined; onTabChange?: (tab: string, extra?: Record<string, string>) => void; savingsPrefill?: ChangePrefill | null | undefined; onSavingsPrefillUsed?: (() => void) | undefined; onPolicyChange?: () => void; projectId?: string; setup: EnergyProjectSetupDto; notes: string; policies: EnergyOperationalPolicyConfigurationDto | null; canEditPolicies?: boolean; canEditSetup?: boolean }) {
   const t = useMessages(projectConfigurationMessages);
   const typeText = useMessages(meterTypeReviewMessages);
   const arrangeText = useMessages(spreadsheetArrangeMessages);
@@ -299,7 +300,7 @@ export function ProjectConfigurationView({ setup, notes, policies, projectId, on
     </div>}
     {tab === "context" && <section className={styles.notes}><header className={styles.sectionHeader}><h3>{t("tabNotes")}</h3>{edit("context",t("updateNotesAdvisor"))}</header><AdvisorFacts projectId={projectId ?? setup.project.id} notes={notes} timezone={doc.project.timezone} canEdit={canEditNotes && !!projectId} onSaved={() => onPolicyChange?.()} />{withoutFacts(notes).trim() ? <ProjectSpatialPreview notes={notes} projectId={projectId ?? setup.project.id} meters={meters.map(meter => ({ id: meter.id, name: meterNames.get(meter.id) ?? meter.id, board: names.get(meter.scope_id) ?? t("unassigned") }))} /> : <div className={styles.empty}><strong>{t("noNotes")}</strong><p>{t("noNotesBody")}</p>{edit("context",t("addProjectInfo"))}</div>}</section>}
     {tab === "targets" && <SiteTargets projectId={projectId ?? setup.project.id} />}
-    {tab === "savings" && <SiteSavings projectId={projectId ?? setup.project.id} />}
+    {tab === "savings" && <SiteSavings projectId={projectId ?? setup.project.id} prefill={savingsPrefill} onPrefillUsed={onSavingsPrefillUsed} />}
     {tab === "billing" && <SiteBilling projectId={projectId ?? setup.project.id} />}
     {tab === "devices" && <SiteDevices projectId={projectId ?? setup.project.id} boardNames={names} boardParents={parents} notInUse={new Set(meters.filter(meter => meter.presentation?.not_in_use).map(meter => meter.id))} alwaysOn={new Set(meters.filter(meter => meter.presentation?.always_on === "true").map(meter => meter.id))} />}
     {tab === "availability" && <DataAvailability projectId={projectId ?? setup.project.id} siteName={doc.project.name} document={doc} canEdit={editable} busy={setupBusy} error={setupError} onSave={(next, message) => void saveDraft(next, message)} />}

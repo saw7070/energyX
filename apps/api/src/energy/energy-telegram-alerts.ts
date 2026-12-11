@@ -3,10 +3,12 @@
  * within the hour rather than the next morning:
  *
  * - Meters Tuya reports offline for half an hour (the same rule as the offline alert email, energy-live-status.ts) go to
- *   the operations chat. Meters that went offline within an hour of each other are one message; two or more together
- *   most likely share a gateway that lost power or its internet connection, so it asks for someone to check on site.
- *   Once Tuya has them online again, one "back online" message. The meters already reported are remembered, so each
- *   outage is reported once.
+ *   the operations chat. Meters behind the same gateway (energy-meter-gateways.ts) that went offline within an hour of
+ *   each other are one message naming the gateway, which says whether the gateway looks down (none of its meters
+ *   online) or fine (some still are). For meters whose gateway is not known, those that went offline within an hour of
+ *   each other are one message; two or more together most likely share a gateway that lost power or its internet
+ *   connection, so it asks for someone to check on site. Once Tuya has them online again, one "back online" message.
+ *   The meters already reported are remembered, so each outage is reported once.
  * - Demand at or above the site's warning level right now (the live peak demand alert) goes to the alerts chat, at most
  *   once a day for the warning and once for going over.
  *
@@ -22,6 +24,7 @@ import { livePeakAlertEmail } from "./energy-alert-emails.js";
 import { readLiveSiteReadings } from "./energy-live-readings.js";
 import { readOnlineMeters } from "./energy-live-status.js";
 import { shortId } from "./energy-meter-alerts.js";
+import { readMeterGateways, type MeterGateway } from "./energy-meter-gateways.js";
 import type { TelegramDelivery } from "./energy-telegram-delivery.js";
 import {
   backTelegramText,
@@ -30,6 +33,7 @@ import {
   openInEnergyX,
   queueTelegramMessages,
   sendTelegramMessages,
+  splitByGateway,
   telegramText,
   type QuietMeter,
   type TelegramMessage,
@@ -67,7 +71,10 @@ export async function runLiveTelegramAlerts(input: {
     });
     const queued = store.transaction(() => {
       const messages: TelegramMessage[] = [
-        ...offlineWatch({ store, projectId: input.projectId, site: project.name, timezone, live, online: readOnlineMeters({ db, projectId: input.projectId, now: nowMs }), now: input.now, publicBaseUrl: input.publicBaseUrl }),
+        ...offlineWatch({
+          store, projectId: input.projectId, site: project.name, timezone, live, online: readOnlineMeters({ db, projectId: input.projectId, now: nowMs }),
+          gateways: readMeterGateways(db, input.projectId), now: input.now, publicBaseUrl: input.publicBaseUrl,
+        }),
         ...(peak ? [{ key: `live:${peak.key}`, role: "alerts" as const, text: telegramText(peak) }] : []),
       ];
       return queueTelegramMessages({ db, projectId: input.projectId, messages, now: input.now });
@@ -88,9 +95,9 @@ export async function runLiveTelegramAlerts(input: {
  */
 function offlineWatch(input: {
   store: EnergyIqTelegramStore; projectId: string; site: string; timezone: string; live: ReturnType<typeof readLiveSiteReadings>;
-  online: ReadonlySet<string>; now: Date; publicBaseUrl?: string | undefined;
+  online: ReadonlySet<string>; gateways: ReadonlyMap<string, MeterGateway>; now: Date; publicBaseUrl?: string | undefined;
 }): TelegramMessage[] {
-  const { store, projectId, site, timezone, live, online } = input;
+  const { store, projectId, site, timezone, live, online, gateways } = input;
   if (!store.chatFor(projectId, "operations")) return [];
   const link = openInEnergyX(input.publicBaseUrl, "/energyiq/project-configuration", { projectId, tab: "availability" });
   const known = new Map(store.listLiveOffline(projectId).map((record) => [record.meterPointId, record]));
@@ -102,24 +109,33 @@ function offlineWatch(input: {
   const forgotten = [...known.values()].filter((record) => !current.has(record.meterPointId) && !online.has(record.meterPointId)
     && input.now.getTime() - Date.parse(record.notifiedAt) > FORGET_AFTER_MS);
   const messages: TelegramMessage[] = [];
-  for (const group of clusterByTime(fresh, (meter) => meter.since)) {
-    const meters: QuietMeter[] = group.map((meter) => ({ id: meter.meterPointId, name: meter.name, since: meter.since }));
-    // The whole site: Tuya has none of its meters online right now.
-    const everyMeter = meters.length > 1 && online.size === 0;
-    messages.push({
-      key: `live-offline:${shortId(meters.map((meter) => `${meter.id}@${meter.since}`).sort().join(","))}`,
-      role: "operations",
-      text: offlineTelegramText({ site, timezone, meters, everyMeter, live: true, link }),
-    });
+  // The gateway looks down when none of the meters behind it is online.
+  const gatewayDown = (key: string) => ![...gateways].some(([meterPointId, gateway]) => gateway.key === key && online.has(meterPointId));
+  for (const split of splitByGateway(fresh, (meter) => gateways.get(meter.meterPointId))) {
+    for (const group of clusterByTime(split.items, (meter) => meter.since)) {
+      const meters: QuietMeter[] = group.map((meter) => ({ id: meter.meterPointId, name: meter.name, since: meter.since }));
+      // The whole site: Tuya has none of its meters online right now.
+      const everyMeter = meters.length > 1 && online.size === 0;
+      messages.push({
+        key: `live-offline:${shortId(meters.map((meter) => `${meter.id}@${meter.since}`).sort().join(","))}`,
+        role: "operations",
+        text: offlineTelegramText({
+          site, timezone, meters, everyMeter, live: true, link,
+          ...(split.gateway ? { gateway: { ...(split.gateway.name ? { name: split.gateway.name } : {}), allDown: gatewayDown(split.gateway.key) } } : {}),
+        }),
+      });
+    }
   }
   const backAt = input.now.toISOString();
-  for (const group of clusterByTime(back, (record) => record.offlineSince)) {
-    const meters: QuietMeter[] = group.map((record) => ({ id: record.meterPointId, name: record.meterName, since: record.offlineSince }));
-    messages.push({
-      key: `live-back:${shortId(meters.map((meter) => `${meter.id}@${meter.since}`).sort().join(","))}`,
-      role: "operations",
-      text: backTelegramText({ site, timezone, meters, back: backAt, live: true, link }),
-    });
+  for (const split of splitByGateway(back, (record) => gateways.get(record.meterPointId))) {
+    for (const group of clusterByTime(split.items, (record) => record.offlineSince)) {
+      const meters: QuietMeter[] = group.map((record) => ({ id: record.meterPointId, name: record.meterName, since: record.offlineSince }));
+      messages.push({
+        key: `live-back:${shortId(meters.map((meter) => `${meter.id}@${meter.since}`).sort().join(","))}`,
+        role: "operations",
+        text: backTelegramText({ site, timezone, meters, back: backAt, live: true, link, ...(split.gateway?.name ? { gateway: split.gateway.name } : {}) }),
+      });
+    }
   }
   store.recordLiveOffline(projectId, fresh.map((meter) => ({ meterPointId: meter.meterPointId, meterName: meter.name, offlineSince: meter.since })), input.now);
   store.clearLiveOffline(projectId, [...back, ...forgotten].map((record) => record.meterPointId));

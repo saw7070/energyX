@@ -6,8 +6,15 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
  */
 export const TUYA_ENERGY_CODES = ["total_forward_energy", "forward_energy_total"] as const;
 const TUYA_POWER_CODE = "cur_power" as const;
-/** Three-phase meters report each phase as one raw value (voltage, current and power together). */
+/**
+ * Three-phase meters (and some single-phase ones) report each phase as one value holding its voltage, current and power
+ * together; see parsePhaseVoltage for the two forms Tuya publishes.
+ */
 const TUYA_PHASE_CODES = ["phase_a", "phase_b", "phase_c"] as const;
+/** Single-phase meters, plugs and breakers: the voltage alone, an integer in the model's scale (usually tenths of a volt). */
+const TUYA_VOLTAGE_CODE = "cur_voltage" as const;
+/** A phase value outside this range is not a mains voltage (a bad decode, or a test value): it is left out, not trusted. */
+const TUYA_MAX_VOLTS = 500;
 /** Largest device list one sync accepts: several sites' worth, still small enough to hold a day's readings in memory. */
 const TUYA_MAX_SYNC_DEVICES = 200;
 const EMPTY_BODY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -82,6 +89,10 @@ export type TuyaDeviceSummary = {
   productName?: string;
   category?: string;
   online: boolean;
+  /** Tuya's `sub` flag: the device reaches the cloud through a gateway (a Zigbee meter). Absent when the list does not say. */
+  sub?: boolean;
+  /** The gateway's device ID, for the device lists that name it (`gateway_id`). Server only, like every device ID. */
+  gatewayId?: string;
 };
 
 export type TuyaEnergyDeviceCheck =
@@ -94,8 +105,26 @@ export type TuyaOpenApiClient = {
   listDevices(input?: { signal?: AbortSignal }): Promise<TuyaDeviceSummary[]>;
   /** Whether a device reports the cumulative energy and power readings a sync needs. */
   checkEnergyDevice(deviceId: string, signal?: AbortSignal): Promise<TuyaEnergyDeviceCheck>;
-  /** Each device's current cumulative energy, as the cloud holds it now: one request per device, no history. */
+  /**
+   * Each device's current cumulative energy, as the cloud holds it now: one request per device, no history. The same
+   * request also asks for the device's voltage when its model has one.
+   */
   readLatestEnergy(input: { devices: TuyaDeviceBinding[]; signal?: AbortSignal }): Promise<TuyaLatestEnergyReading[]>;
+  /**
+   * The device IDs of a gateway's sub-devices (GET /v1.0/devices/{device_id}/sub-devices), to know which gateway each
+   * Zigbee meter is behind. One request per gateway; called about once a day.
+   */
+  listSubDevices?(gatewayId: string, signal?: AbortSignal): Promise<string[]>;
+};
+
+export type TuyaVoltageReading = {
+  /**
+   * Volts per phase, phase A first: one value for a single-phase meter, three for a three-phase one. Null for a phase
+   * whose value Tuya did not give or that could not be decoded.
+   */
+  phases: Array<number | null>;
+  /** When the device last reported a voltage. */
+  reportedAt?: string;
 };
 
 export type TuyaLatestEnergyReading = {
@@ -104,6 +133,8 @@ export type TuyaLatestEnergyReading = {
   energyKwh?: number;
   /** When the device last reported that value, which can be well before now for an offline device. */
   reportedAt?: string;
+  /** Present when the device's model has a voltage and the cloud gave at least one phase of it. */
+  voltage?: TuyaVoltageReading;
   error?: string;
 };
 
@@ -292,16 +323,20 @@ export const createTuyaOpenApiClient = (options: TuyaClientOptions): TuyaOpenApi
   };
 
   // A device's model does not change while the server runs; the 15-minute live read would otherwise ask every time.
-  const propertiesByDevice = new Map<string, TuyaDeviceProperties>();
-  const cachedPropertyEvidence = async (deviceId: string, signal?: AbortSignal): Promise<TuyaDeviceProperties> => {
-    const cached = propertiesByDevice.get(deviceId);
+  const modelByDevice = new Map<string, TuyaModelEvidence>();
+  const cachedModelEvidence = async (deviceId: string, signal?: AbortSignal): Promise<TuyaModelEvidence> => {
+    const cached = modelByDevice.get(deviceId);
     if (cached) return cached;
-    const properties = await readPropertyEvidence(deviceId, signal);
-    propertiesByDevice.set(deviceId, properties);
-    return properties;
+    const evidence = await readModelEvidence(deviceId, signal);
+    modelByDevice.set(deviceId, evidence);
+    return evidence;
   };
 
-  const readPropertyEvidence = async (deviceId: string, signal?: AbortSignal): Promise<TuyaDeviceProperties> => {
+  const readPropertyEvidence = async (deviceId: string, signal?: AbortSignal): Promise<TuyaDeviceProperties> =>
+    (await readModelEvidence(deviceId, signal)).properties;
+
+  /** The device's thing model: what the daily update imports, and where the live read finds its voltage. */
+  const readModelEvidence = async (deviceId: string, signal?: AbortSignal): Promise<TuyaModelEvidence> => {
     const result = requireRecord(
       await businessGet(`/v2.0/cloud/thing/${encodeURIComponent(deviceId)}/model`, {}, signal),
       "ENERGYIQ_TUYA_MODEL_INVALID",
@@ -326,9 +361,12 @@ export const createTuyaOpenApiClient = (options: TuyaClientOptions): TuyaOpenApi
     }
     const phaseCodes = TUYA_PHASE_CODES.filter((code) => findObjectByCode(model, code));
     return {
-      totalForwardEnergy,
-      ...(currentPower ? { currentPower } : {}),
-      ...(phaseCodes.length > 0 ? { phaseCodes } : {}),
+      properties: {
+        totalForwardEnergy,
+        ...(currentPower ? { currentPower } : {}),
+        ...(phaseCodes.length > 0 ? { phaseCodes } : {}),
+      },
+      ...voltageSourceOf(model, phaseCodes),
     };
   };
 
@@ -413,26 +451,40 @@ export const createTuyaOpenApiClient = (options: TuyaClientOptions): TuyaOpenApi
       return mapWithConcurrency(input.devices, 4, async (binding): Promise<TuyaLatestEnergyReading> => {
         if (input.signal?.aborted) throw new Error("ENERGYIQ_TUYA_REQUEST_ABORTED");
         try {
-          const energy = (await cachedPropertyEvidence(binding.deviceId, input.signal)).totalForwardEnergy;
-          const result = requireRecord(await businessGet(
-            `/v2.0/cloud/thing/${encodeURIComponent(binding.deviceId)}/shadow/properties`,
-            { codes: energy.code },
-            input.signal,
-          ), "ENERGYIQ_TUYA_SHADOW_INVALID");
-          const property = (Array.isArray(result.properties) ? result.properties : [])
-            .find((candidate): candidate is Record<string, unknown> => isRecord(candidate) && candidate.code === energy.code);
+          const evidence = await cachedModelEvidence(binding.deviceId, input.signal);
+          const energy = evidence.properties.totalForwardEnergy;
+          const shadow = (codes: string[]) => businessGet(`/v2.0/cloud/thing/${encodeURIComponent(binding.deviceId)}/shadow/properties`, { codes: codes.join(",") }, input.signal);
+          // The voltage comes with the energy in the same request: no extra call to Tuya. Should Tuya refuse the
+          // voltage codes for a device, its energy is asked for alone, then and from then on: the energy comes first.
+          let answer: unknown;
+          if (evidence.voltage) {
+            try {
+              answer = await shadow([energy.code, ...evidence.voltage.codes]);
+            } catch (error) {
+              if (refusesAccount(error)) throw error;
+              delete evidence.voltage;
+              answer = await shadow([energy.code]);
+            }
+          } else {
+            answer = await shadow([energy.code]);
+          }
+          const result = requireRecord(answer, "ENERGYIQ_TUYA_SHADOW_INVALID");
+          const properties = (Array.isArray(result.properties) ? result.properties : [])
+            .filter((candidate): candidate is Record<string, unknown> => isRecord(candidate));
+          const property = properties.find((candidate) => candidate.code === energy.code);
           const raw = property ? Number(property.value) : Number.NaN;
           if (!Number.isFinite(raw) || raw < 0) return { sourceLabel: binding.sourceLabel, error: "ENERGYIQ_TUYA_SHADOW_VALUE_MISSING" };
           const time = Number(property?.time);
+          const voltage = evidence.voltage ? readShadowVoltage(evidence.voltage, properties) : undefined;
           return {
             sourceLabel: binding.sourceLabel,
             energyKwh: raw / (10 ** energy.scale),
             ...(Number.isSafeInteger(time) && time > 0 ? { reportedAt: new Date(time).toISOString() } : {}),
+            ...(voltage ? { voltage } : {}),
           };
         } catch (error) {
           // One unreadable meter must not hide the rest of the site; a refused account still fails the whole read.
-          if (error instanceof TuyaOpenApiError && (isTokenError(error) || /:1114\b|:1004\b|:1106\b/u.test(error.message))) throw error;
-          if (error instanceof Error && error.message === "ENERGYIQ_TUYA_REQUEST_ABORTED") throw error;
+          if (refusesAccount(error)) throw error;
           return { sourceLabel: binding.sourceLabel, error: error instanceof Error ? error.message.slice(0, 160) : "ENERGYIQ_TUYA_REQUEST_FAILED" };
         }
       });
@@ -450,6 +502,13 @@ export const createTuyaOpenApiClient = (options: TuyaClientOptions): TuyaOpenApi
           throw error;
         }
       }
+    },
+    async listSubDevices(gatewayId, signal) {
+      if (!/^[A-Za-z0-9]{8,64}$/u.test(gatewayId)) throw new Error("ENERGYIQ_TUYA_DEVICE_ID_INVALID");
+      const result = await businessGet(`/v1.0/devices/${encodeURIComponent(gatewayId)}/sub-devices`, {}, signal);
+      // Tuya documents the result as the list of sub-devices; anything else is read as none rather than guessed at.
+      return [...new Set((Array.isArray(result) ? result : [])
+        .flatMap((row) => (isRecord(row) && typeof row.id === "string" && /^[A-Za-z0-9]{8,64}$/u.test(row.id) ? [row.id] : [])))];
     },
     async checkEnergyDevice(deviceId, signal) {
       if (!/^[A-Za-z0-9]{8,64}$/u.test(deviceId)) return { ok: false, reason: "ENERGYIQ_TUYA_DEVICE_ID_INVALID" };
@@ -515,6 +574,16 @@ const TUYA_RATE_LIMIT_BACKOFF_MS = 1_000;
 const TUYA_DEVICE_LIST_MAX_PAGES = 50;
 
 /** Only the fields an administrator needs to recognise a device; Tuya also returns its LAN key, which stays here. */
+/**
+ * The names (never the values) of the fields each listed device came with, kept beside the summary rather than in it,
+ * so they stay on the server: a copy of the summary does not carry them. Only for a log line that shows which fields
+ * Tuya's device list gives, such as whether it names a meter's gateway.
+ */
+const deviceFieldNames = new WeakMap<object, readonly string[]>();
+
+/** The field names Tuya's device list gave for this device, if it came from the list. */
+export const tuyaDeviceFieldNames = (device: object): readonly string[] | undefined => deviceFieldNames.get(device);
+
 const parseDeviceSummary = (value: unknown): TuyaDeviceSummary | undefined => {
   if (!isRecord(value) || typeof value.id !== "string" || !/^[A-Za-z0-9]{8,64}$/u.test(value.id)) return undefined;
   const text = (candidate: unknown): string | undefined =>
@@ -523,14 +592,102 @@ const parseDeviceSummary = (value: unknown): TuyaDeviceSummary | undefined => {
   const productName = text(value.productName) ?? text(value.product_name);
   const category = text(value.category);
   const online = value.isOnline ?? value.online ?? value.is_online;
-  return {
+  const gatewayId = value.gateway_id ?? value.gatewayId;
+  const summary: TuyaDeviceSummary = {
     id: value.id,
     name,
     ...(productName ? { productName } : {}),
     ...(category ? { category } : {}),
     online: online === true,
+    ...(typeof value.sub === "boolean" ? { sub: value.sub } : {}),
+    ...(typeof gatewayId === "string" && gatewayId !== value.id && /^[A-Za-z0-9]{8,64}$/u.test(gatewayId) ? { gatewayId } : {}),
+  };
+  deviceFieldNames.set(summary, Object.keys(value).filter((key) => /^[A-Za-z0-9_]{1,40}$/u.test(key)).slice(0, 60));
+  return summary;
+};
+
+/** An answer every other device of the account would get too (signed out, blocked, refused), or the caller stopping. */
+const refusesAccount = (error: unknown): boolean =>
+  (error instanceof TuyaOpenApiError && (isTokenError(error) || /:1114\b|:1004\b|:1106\b/u.test(error.message)))
+  || (error instanceof Error && error.message === "ENERGYIQ_TUYA_REQUEST_ABORTED");
+
+/** What a device's model says, kept per device by the live read. */
+type TuyaModelEvidence = {
+  properties: TuyaDeviceProperties;
+  /** Where the device's voltage is, when its model has one. */
+  voltage?: TuyaVoltageSource;
+};
+
+type TuyaVoltageSource =
+  | { kind: "single"; codes: [typeof TUYA_VOLTAGE_CODE]; scale: number }
+  | { kind: "phases"; codes: string[] };
+
+/**
+ * A three-phase meter's voltage is in its phase values; a single-phase device with `cur_voltage` reads that (decoded by
+ * its model's own scale), and one with only `phase_a` reads phase A. A model with neither has no voltage to read.
+ */
+const voltageSourceOf = (model: unknown, phaseCodes: readonly string[]): { voltage?: TuyaVoltageSource } => {
+  if (phaseCodes.length <= 1 && findObjectByCode(model, TUYA_VOLTAGE_CODE)) {
+    try {
+      const evidence = findPropertyEvidence(model, TUYA_VOLTAGE_CODE);
+      if (normaliseTuyaUnit(evidence.unit) === "v") return { voltage: { kind: "single", codes: [TUYA_VOLTAGE_CODE], scale: evidence.scale } };
+    } catch {
+      // A voltage the model does not describe in volts is not read.
+    }
+  }
+  return phaseCodes.length ? { voltage: { kind: "phases", codes: [...phaseCodes] } } : {};
+};
+
+/** The voltage in a shadow response, per phase; undefined when no phase could be read. */
+const readShadowVoltage = (source: TuyaVoltageSource, properties: ReadonlyArray<Record<string, unknown>>): TuyaVoltageReading | undefined => {
+  const byCode = new Map(properties.map((property) => [property.code, property]));
+  const phases = source.codes.map((code) => {
+    const property = byCode.get(code);
+    if (!property) return null;
+    if (source.kind === "single") {
+      const raw = typeof property.value === "number" ? property.value : typeof property.value === "string" && property.value.trim() ? Number(property.value) : Number.NaN;
+      return plausibleVolts(raw / (10 ** source.scale));
+    }
+    return parsePhaseVoltage(property.value);
+  });
+  if (phases.every((value) => value === null)) return undefined;
+  const times = source.codes.map((code) => Number(byCode.get(code)?.time)).filter((time) => Number.isSafeInteger(time) && time > 0);
+  return {
+    // A three-phase meter always gives three entries, so phase B stays phase B when phase A is missing.
+    phases: source.kind === "phases" && source.codes.length === 3 ? phases : phases.slice(0, 1),
+    ...(times.length ? { reportedAt: new Date(Math.max(...times)).toISOString() } : {}),
   };
 };
+
+/**
+ * The voltage in one phase value (phase_a, phase_b or phase_c), in the two forms Tuya publishes for it:
+ * - the cloud's standard status: JSON such as {"voltage":217.6,"electricCurrent":1.000,"power":10.000}, voltage in volts;
+ * - the device's raw data point: 8 bytes, Base64 in the cloud, voltage in the first 2 (big-endian, tenths of a volt),
+ *   then current (3 bytes) and power (3 bytes). Tuya's own example, 08 80 00 03 E8 00 27 10, is 217.6 V.
+ * Any other shape or length is not guessed at: the phase is left unread.
+ */
+export const parsePhaseVoltage = (value: unknown): number | null => {
+  const fromJson = (record: Record<string, unknown>): number | null =>
+    typeof record.voltage === "number" ? plausibleVolts(record.voltage) : typeof record.voltage === "string" && record.voltage.trim() ? plausibleVolts(Number(record.voltage)) : null;
+  if (isRecord(value)) return fromJson(value);
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      return isRecord(parsed) ? fromJson(parsed) : null;
+    } catch {
+      return null;
+    }
+  }
+  if (!/^[A-Za-z0-9+/]{11}=$/u.test(text)) return null;
+  const bytes = Buffer.from(text, "base64");
+  if (bytes.length !== 8) return null;
+  return plausibleVolts(((bytes[0]! << 8) | bytes[1]!) / 10);
+};
+
+const plausibleVolts = (value: number): number | null =>
+  Number.isFinite(value) && value >= 0 && value <= TUYA_MAX_VOLTS ? Math.round(value * 10) / 10 : null;
 
 const uniqueDevices = (devices: TuyaDeviceSummary[]): TuyaDeviceSummary[] => {
   const seen = new Set<string>();

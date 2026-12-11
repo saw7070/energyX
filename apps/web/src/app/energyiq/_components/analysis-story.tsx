@@ -17,6 +17,7 @@ import { forecastMessages } from "./forecast-messages";
 import { forecastNextMonth, localDate, type Forecast } from "./forecast-model";
 import { configApi, type EnergyOperationalPolicyConfigurationDto } from "../../../lib/config-api";
 import { useEnergyIqLocale, useMessages } from "./energyiq-locale";
+import { useOptionalEnergyIqAccess } from "./energyiq-access";
 import { intlLocale } from "./energyiq-messages";
 import type { EnergyIqLocale, Translate } from "./energyiq-messages";
 import { EnergyIcon, type EnergyIconName } from "./icons";
@@ -794,9 +795,29 @@ function AheadSection({ story, data }: { story: Story; data: AnalysisData }) {
   </StoryCard>;
 }
 
+/**
+ * Facility → Savings with a new change filled in from a plan item: its title, its meter when the item is about one,
+ * and its yearly saving as kWh a month, so its saving is verified once it is done.
+ */
+export function recordChangeHref(item: Pick<Story["plan"][number], "id" | "title" | "annualKwh" | "provenKwh">, data: AnalysisData): string {
+  const known = new Set([...data.current.project.meters, ...data.current.spaces.flatMap(space => space.meters)].map(meter => meter.id));
+  const id = item.id.replace(/^(off|check)-/u, "");
+  const meters = id !== item.id && known.has(id) ? [id] : [];
+  // The action's own figure (e.g. switched off after hours): the lower one can be close to nothing for equipment that already idles low.
+  const yearly = item.annualKwh ?? item.provenKwh;
+  return `/energyiq/project-configuration?${new URLSearchParams({
+    projectId: data.projectId, tab: "savings", record: "1", name: item.title,
+    ...(meters.length ? { meters: meters.join(",") } : {}), ...(yearly && yearly > 0 ? { expected: String(Math.round(yearly / 12)) } : {}),
+  })}`;
+}
+
 function PlanSection({ story, data, money }: { story: Story; data: AnalysisData; money: (amount: number | null) => string }) {
   const t = useStoryText(story.meaning);
   const { locale } = useEnergyIqLocale();
+  // Recording a change is for people who may change the Facility page.
+  const access = useOptionalEnergyIqAccess();
+  const project = access?.access?.projects.find(item => item.id === data.projectId) ?? (access?.activeProject?.id === data.projectId ? access.activeProject : null);
+  const canRecord = !!project?.capabilities?.editConfiguration;
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [fixCost, setFixCost] = useState<Record<string, string>>({});
   const confidence = { High: "bg-emerald-50 text-emerald-700 ring-emerald-200", Medium: "bg-blue-50 text-blue-700 ring-blue-200", "Check first": "bg-slate-100 text-slate-700 ring-slate-200" };
@@ -834,9 +855,12 @@ function PlanSection({ story, data, money }: { story: Story; data: AnalysisData;
               <input type="number" min={0} inputMode="decimal" aria-label={t("plan.costToFixLabel", { title: item.title, currency: story.currency ?? "" })} value={fixCost[item.id] ?? ""} onChange={event => setFixCost({ ...fixCost, [item.id]: event.target.value })} placeholder={t("plan.costPlaceholder")} className="w-24 rounded-md border border-slate-200 bg-white px-2 py-1 text-slate-900" />
               <span className="font-medium text-slate-900">{payback == null ? t("plan.enterCost") : payback < 1 ? t("plan.paybackUnderMonth") : payback < 24 ? t(Math.round(payback) === 1 ? "plan.paybackMonths.one" : "plan.paybackMonths.other", { count: num(payback, 0) }) : t("plan.paybackYears", { count: num(payback / 12, 1) })}{payback != null ? <span className="font-normal text-slate-500">{t(lowBasis ? "plan.atLower" : "plan.ifSwitchedOff")}</span> : null}</span>
             </label> : <span>{item.confidence === "Check first" ? t("plan.confirm") : ""}</span>}
-            {item.actionId
-              ? <Link href={`/energyiq/actions?${new URLSearchParams({ projectId: data.projectId, actionId: item.actionId })}`} className="rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50">{t("plan.openAction")}</Link>
-              : <Link href={`/energyiq/reports?${new URLSearchParams({ projectId: data.projectId, sessionId: "new" })}`} className="rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50">{t("plan.ask")}</Link>}
+            <span className="flex flex-wrap gap-2">
+              {canRecord && <Link href={recordChangeHref(item, data)} className="rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50">{t("plan.record")}</Link>}
+              {item.actionId
+                ? <Link href={`/energyiq/actions?${new URLSearchParams({ projectId: data.projectId, actionId: item.actionId })}`} className="rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50">{t("plan.openAction")}</Link>
+                : <Link href={`/energyiq/reports?${new URLSearchParams({ projectId: data.projectId, sessionId: "new" })}`} className="rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50">{t("plan.ask")}</Link>}
+            </span>
           </div>
         </td>
       </tr>}

@@ -120,18 +120,28 @@ function cellsOn(series: TrendSeries, date: string): TrendCell[] {
 }
 
 /**
- * One date of one series: kWh in the compared hours, energy sent late included (null with no reading at all), and
- * whether the day is complete by the same rule as scopeDays.
+ * One date of one series hour by hour: `hours[h]` is the kWh read in hour h, energy sent late included (null with no
+ * reading at all), and whether the day is complete by the same rule as scopeDays.
  */
-function seriesDay(series: TrendSeries, date: string, include: (date: string, hour: number) => boolean): { kwh: number | null; complete: boolean } {
-  let minutes = 0, recovered = 0, measured = 0, problem = false;
+function seriesHours(series: TrendSeries, date: string): { hours: number[] | null; complete: boolean } {
+  let minutes = 0, recovered = 0, problem = false;
+  const hours = new Array<number>(24).fill(0);
   for (const cell of cellsOn(series, date)) {
     minutes += cell[3];
     recovered += cell[5] ?? 0;
     if (cell[4] !== 0) problem = true;
-    if (include(date, cell[1])) measured += (cell[2] ?? 0) + (cell[5] ?? 0);
+    if (cell[1] >= 0 && cell[1] < 24) hours[cell[1]]! += (cell[2] ?? 0) + (cell[5] ?? 0);
   }
-  return { kwh: minutes > 0 || recovered > 0 ? measured : null, complete: minutes >= series.expectedMinutesPerHour * 24 && !problem };
+  return { hours: minutes > 0 || recovered > 0 ? hours : null, complete: minutes >= series.expectedMinutesPerHour * 24 && !problem };
+}
+
+/**
+ * One date of one series: kWh in the compared hours, energy sent late included (null with no reading at all), and
+ * whether the day is complete by the same rule as scopeDays.
+ */
+function seriesDay(series: TrendSeries, date: string, include: (date: string, hour: number) => boolean): { kwh: number | null; complete: boolean } {
+  const { hours, complete } = seriesHours(series, date);
+  return { kwh: hours ? hours.reduce((sum, kwh, hour) => include(date, hour) ? sum + kwh : sum, 0) : null, complete };
 }
 
 /**
@@ -165,6 +175,35 @@ function metersDay(sources: readonly Source[], ids: readonly string[], date: str
     if (!day.complete && !silent.has(id)) complete = false;
   }
   return { kwh: read ? kwh : null, complete: complete && read };
+}
+
+/** One date's readings hour by hour (see hourlyReadings). */
+export type HourlyDayReading = { date: string; hours: number[] | null; complete: boolean };
+
+/**
+ * Each date's readings hour by hour, by the before and after's own rules: the site's official total when no meter is
+ * listed, otherwise the listed meters added up; complete only when every meter in use is (a meter whose silence is
+ * expected never makes a day incomplete). `hours[h]` includes energy sent late, and is null with no reading at all.
+ * The verified saving (verified-savings.ts) works from these, so both judge a day the same way.
+ */
+export function hourlyReadings(data: AnalysisData, meterIds: readonly string[], dates: readonly string[]): HourlyDayReading[] {
+  const sources = sourcesOf(data);
+  const silent = silentByDesignIds(data);
+  return dates.map(date => {
+    if (!meterIds.length) {
+      const source = sources.find(item => item.dates.has(date) && item.total);
+      return { date, ...(source ? seriesHours(source.total!, date) : { hours: null, complete: false }) };
+    }
+    const hours = new Array<number>(24).fill(0);
+    let read = false, complete = true;
+    for (const id of meterIds) {
+      const series = sources.find(item => item.dates.has(date) && item.meters.has(id))?.meters.get(id);
+      const day = series ? seriesHours(series, date) : { hours: null, complete: false };
+      if (day.hours) { read = true; for (let hour = 0; hour < 24; hour += 1) hours[hour]! += day.hours[hour]!; }
+      if (!day.complete && !silent.has(id)) complete = false;
+    }
+    return { date, hours: read ? hours : null, complete: complete && read };
+  });
 }
 
 const mean = (values: number[]) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;

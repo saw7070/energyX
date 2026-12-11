@@ -6,6 +6,8 @@ import { logger } from "../observability/logger.js";
 import { recordLiveSamples } from "./energy-live-samples.js";
 import { resolveEnergyTuyaProjectConnector, type EnergyTuyaProjectConnector } from "./energy-tuya-connector.js";
 import { readOfflineMeters, recordDeviceStatus } from "./energy-live-status.js";
+import { recordLiveVoltages } from "./energy-live-voltage.js";
+import { refreshGatewayLinks, type GatewayListDevice } from "./energy-meter-gateways.js";
 import type { TuyaDeviceBinding, TuyaLatestEnergyReading } from "./tuya-openapi-client.js";
 
 /**
@@ -14,7 +16,9 @@ import type { TuyaDeviceBinding, TuyaLatestEnergyReading } from "./tuya-openapi-
  * Nothing here is published: the daily update stays the official record, and these readings only show what is
  * happening now. Each meter keeps only its latest two readings and the first reading of the day; each value is also
  * kept for a day with the time the meter sent it, for the alerts within the hour (energy-live-hour-alerts.ts), which
- * run after each site's check from what it already read.
+ * run after each site's check from what it already read. The same request gives each meter's voltage
+ * (energy-live-voltage.ts, for the low-voltage alert), and the device list read for which meters are online also says
+ * which gateway each meter is behind (energy-meter-gateways.ts, refreshed about once a day).
  */
 export const LIVE_READING_INTERVAL_MS = 15 * 60_000;
 /** A meter whose last reading is older than this is not "live"; Overview says so instead of showing old power. */
@@ -121,16 +125,7 @@ export const readLiveSiteReadings = (input: {
   now?: number;
 }): LiveSiteReadings => {
   const now = input.now ?? Date.now();
-  const project = input.metadataStore.energyIq.getProject(input.projectId);
-  const document = publishedDocument(input.metadataStore, input.projectId, project.hierarchy_revision_id);
-  const timezone = document?.project.timezone ?? "Asia/Singapore";
-  const rows = document?.meter_mapping?.rows.filter((row) => row.resource === "electricity") ?? [];
-  // The name people gave the meter, as everywhere else in the app; the panel label is the fallback.
-  const names = new Map(rows.map((row) => [row.id, row.presentation?.short_name?.trim() || row.presentation?.device_name?.trim() || row.presentation?.circuit_name?.trim() || row.display_name]));
-  const notInUse = new Set(rows.filter((row) => row.presentation?.not_in_use).map((row) => row.id));
-  // Used now and then (presentation.occasional_use): quiet, even offline, between uses is normal, so never an alert.
-  const occasional = new Set(rows.filter((row) => row.presentation?.occasional_use === "true").map((row) => row.id));
-  const offWithLights = new Set(rows.filter((row) => row.presentation?.off_with_lights).map((row) => row.id));
+  const { document, timezone, names, notInUse, occasional, offWithLights } = livePublishedMeters(input.metadataStore, input.projectId);
   const official = officialProjectMeterIds(document);
   ensureTable(input.metadataStore.db);
   const stored = input.metadataStore.db
@@ -175,13 +170,44 @@ export const readLiveSiteReadings = (input: {
   };
 };
 
+/**
+ * The site's published electricity meters as the live views name them: the name people gave each meter, as everywhere
+ * else in the app (the panel label is the fallback), and the meters whose silence is expected.
+ */
+export const livePublishedMeters = (metadataStore: MetadataStore, projectId: string): {
+  document: EnergyIqProjectSetupDocument | undefined;
+  timezone: string;
+  names: Map<string, string>;
+  notInUse: Set<string>;
+  occasional: Set<string>;
+  offWithLights: Set<string>;
+} => {
+  const project = metadataStore.energyIq.getProject(projectId);
+  const document = publishedDocument(metadataStore, projectId, project.hierarchy_revision_id);
+  const rows = document?.meter_mapping?.rows.filter((row) => row.resource === "electricity") ?? [];
+  return {
+    document,
+    timezone: document?.project.timezone ?? "Asia/Singapore",
+    names: new Map(rows.map((row) => [row.id, row.presentation?.short_name?.trim() || row.presentation?.device_name?.trim() || row.presentation?.circuit_name?.trim() || row.display_name])),
+    notInUse: new Set(rows.filter((row) => row.presentation?.not_in_use).map((row) => row.id)),
+    // Used now and then (presentation.occasional_use): quiet, even offline, between uses is normal, so never an alert.
+    occasional: new Set(rows.filter((row) => row.presentation?.occasional_use === "true").map((row) => row.id)),
+    offWithLights: new Set(rows.filter((row) => row.presentation?.off_with_lights).map((row) => row.id)),
+  };
+};
+
 /** Read one connected site's meters now and store the values. Meters that fail are skipped, not zeroed. */
 export const pollLiveReadings = async (input: {
   metadataStore: MetadataStore;
   connector: EnergyTuyaProjectConnector;
   readLatestEnergy: (input: { devices: TuyaDeviceBinding[]; credentials?: EnergyTuyaProjectConnector["credentials"]; signal?: AbortSignal }) => Promise<TuyaLatestEnergyReading[]>;
-  /** The account's devices with whether each is online now, for the offline alert. */
-  listDevices?: (input: { credentials?: EnergyTuyaProjectConnector["credentials"]; signal?: AbortSignal }) => Promise<Array<{ id: string; online: boolean }>>;
+  /**
+   * The account's devices with whether each is online now, for the offline alert; with Tuya's `sub` flag (and gateway,
+   * when the list names it) for which gateway each meter is behind.
+   */
+  listDevices?: (input: { credentials?: EnergyTuyaProjectConnector["credentials"]; signal?: AbortSignal }) => Promise<GatewayListDevice[]>;
+  /** A gateway's sub-devices, asked about once a day to link each meter to its gateway (energy-meter-gateways.ts). */
+  listSubDevices?: (input: { gatewayId: string; credentials?: EnergyTuyaProjectConnector["credentials"]; signal?: AbortSignal }) => Promise<string[]>;
   now?: () => number;
   signal?: AbortSignal;
 }): Promise<{ read: number; failed: number }> => {
@@ -205,10 +231,11 @@ export const pollLiveReadings = async (input: {
     readings,
   });
   let online: Map<string, boolean> | undefined;
+  let devices: GatewayListDevice[] | undefined;
   if (input.listDevices) {
     // A failed status check must not cost the power readings above; the next poll tries again.
     try {
-      const devices = await input.listDevices({
+      devices = await input.listDevices({
         ...(input.connector.credentials ? { credentials: input.connector.credentials } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
@@ -253,6 +280,49 @@ export const pollLiveReadings = async (input: {
   } catch (error) {
     log.warn("samples not kept", { project_id: input.connector.projectId, code: error instanceof Error ? error.message.slice(0, 160) : "unknown" });
   }
+  // Each meter's voltage from the same read, for the low-voltage alert. Never at the cost of the readings above.
+  try {
+    const byLabel = new Map(latest.map((reading) => [reading.sourceLabel, reading]));
+    recordLiveVoltages({
+      db: input.metadataStore.db,
+      projectId: input.connector.projectId,
+      polledAt: readAt,
+      samples: input.connector.devices.flatMap((binding) => {
+        const meterPointId = meterByLabel.get(binding.sourceLabel);
+        if (!meterPointId) return [];
+        const voltage = byLabel.get(binding.sourceLabel)?.voltage;
+        const isOnline = online?.get(binding.deviceId);
+        return [{ meterPointId, ...(voltage ? { voltage } : {}), ...(isOnline !== undefined ? { online: isOnline } : {}) }];
+      }),
+    });
+  } catch (error) {
+    log.warn("voltage not kept", { project_id: input.connector.projectId, code: error instanceof Error ? error.message.slice(0, 160) : "unknown" });
+  }
+  // Which gateway each meter is behind, from the device list just read: about once a day, a few calls at most.
+  if (devices) {
+    try {
+      const listSubDevices = input.listSubDevices;
+      await refreshGatewayLinks({
+        db: input.metadataStore.db,
+        projectId: input.connector.projectId,
+        bindings: input.connector.devices.flatMap((binding) => {
+          const meterPointId = meterByLabel.get(binding.sourceLabel);
+          return meterPointId ? [{ meterPointId, deviceId: binding.deviceId }] : [];
+        }),
+        devices,
+        ...(listSubDevices ? {
+          listSubDevices: (gatewayId: string) => listSubDevices({
+            gatewayId,
+            ...(input.connector.credentials ? { credentials: input.connector.credentials } : {}),
+            ...(input.signal ? { signal: input.signal } : {}),
+          }),
+        } : {}),
+        now: readAt,
+      });
+    } catch (error) {
+      log.warn("gateway links not kept", { project_id: input.connector.projectId, code: error instanceof Error ? error.message.slice(0, 160) : "unknown" });
+    }
+  }
   return { read: readings.length, failed: latest.length - readings.length };
 };
 
@@ -271,6 +341,7 @@ export const createEnergyLiveReadingsPoller = (input: {
   metadataStore: MetadataStore;
   readLatestEnergy: Parameters<typeof pollLiveReadings>[0]["readLatestEnergy"];
   listDevices?: Parameters<typeof pollLiveReadings>[0]["listDevices"];
+  listSubDevices?: Parameters<typeof pollLiveReadings>[0]["listSubDevices"];
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   intervalMs?: number;
@@ -299,6 +370,7 @@ export const createEnergyLiveReadingsPoller = (input: {
               connector,
               readLatestEnergy: input.readLatestEnergy,
               ...(input.listDevices ? { listDevices: input.listDevices } : {}),
+              ...(input.listSubDevices ? { listSubDevices: input.listSubDevices } : {}),
               ...(input.now ? { now: input.now } : {}),
               signal: controller.signal,
             });

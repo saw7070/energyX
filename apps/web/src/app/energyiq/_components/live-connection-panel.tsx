@@ -19,8 +19,14 @@ export type LiveConnectionDto = {
   connected: boolean;
   accountHint?: string;
   publishedSetup: boolean;
-  /** `offWithLights`: powered with the lights it measures, so offline while they are off is normal. */
-  meters: Array<{ meterPointId: string; name: string; sourceLabel: string; device?: { ref: string; name: string; productName?: string }; offWithLights?: boolean; offlineSince?: string }>;
+  /**
+   * `offWithLights`: powered with the lights it measures, so offline while they are off is normal. `voltage`: volts per
+   * phase at the latest live check (null for a phase that gave none). `gatewayName`: the Tuya gateway it is behind.
+   */
+  meters: Array<{
+    meterPointId: string; name: string; sourceLabel: string; device?: { ref: string; name: string; productName?: string }; offWithLights?: boolean; offlineSince?: string;
+    voltage?: { volts: Array<number | null>; readAt: string }; gatewayName?: string;
+  }>;
   matchedCount: number;
   ready: boolean;
   schedule: { enabled: boolean; localHour: number; timezone: string };
@@ -57,6 +63,10 @@ type CheckDto = { ok: boolean; message?: string; deviceCount?: number; gateways?
 type LiveKey = keyof (typeof liveConnectionMessages)["en"] & string;
 /** As the server's offline alert: a meter that turns off with its lights is offline only after missing a night too. */
 const OFF_WITH_LIGHTS_ALERT_MS = 16 * 3_600_000;
+
+/** "231 V" for one phase; "231 / 229 / 230 V" for three, with "–" for a phase that gave none. Undefined with none at all. */
+export const formatVolts = (volts: ReadonlyArray<number | null>): string | undefined =>
+  volts.some((value) => value !== null) ? `${volts.map((value) => (value === null ? "–" : String(Math.round(value)))).join(" / ")} V` : undefined;
 type T = Translate<LiveKey>;
 
 const normalise = (value: string): string => value.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
@@ -458,10 +468,14 @@ export function LiveConnectionPanel({ projectId, onChanged, canAddMeters = true 
               {meter.sourceLabel !== meter.name ? <span className="ml-2 font-mono text-[11px] text-muted">{meter.sourceLabel}</span> : null}
               {reason ? <p className="mt-1 text-xs text-amber-900">{t(checkReasonKey(reason))}</p> : null}
             </td>
-            <td className="px-4 py-3 align-top">{rowEditing ? deviceSelect(meter) : deviceLabel(meter)}</td>
+            <td className="px-4 py-3 align-top">
+              {rowEditing ? deviceSelect(meter) : deviceLabel(meter)}
+              {!rowEditing && meter.device && meter.gatewayName ? <p className="mt-1 text-[11px] text-muted">{t("status.gateway", { name: meter.gatewayName })}</p> : null}
+            </td>
             <td className="px-4 py-3 align-top">
               <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-semibold ${TONE_PILL[status.tone]}`}><Dot tone={status.tone} small />{status.label}</span>
               {status.detail ? <p className="mt-1 text-[11px] text-muted">{status.detail}</p> : null}
+              {meter.device && meter.voltage && formatVolts(meter.voltage.volts) ? <p className="mt-0.5 text-[11px] text-muted">{t("status.voltage", { volts: formatVolts(meter.voltage.volts)! })}</p> : null}
             </td>
             {kind === "server" ? null : <td className="whitespace-nowrap px-4 py-3 text-right align-top">
               {kind === "preview"

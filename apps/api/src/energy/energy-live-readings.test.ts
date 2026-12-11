@@ -1,11 +1,13 @@
-import { createMetadataStore } from "@datafoundry/metadata";
+import { createMetadataStore, EnergyIqLiveMeterStore } from "@datafoundry/metadata";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ensureEnergyIqBootstrap } from "./energy-bootstrap.js";
 import { pollLiveReadings, readLiveSiteReadings, recordLiveReadings } from "./energy-live-readings.js";
+import { readLatestVoltages } from "./energy-live-voltage.js";
+import { readMeterGateways } from "./energy-meter-gateways.js";
 import type { EnergyTuyaProjectConnector } from "./energy-tuya-connector.js";
 import { TUYA_OFFICE_PROJECT_ID } from "./tuya-office-project.js";
 
@@ -129,6 +131,58 @@ describe("Offline meters", () => {
       });
       expect(result).toEqual({ read: 1, failed: 0 });
       expect(readLiveSiteReadings({ metadataStore: metadata, projectId: TUYA_OFFICE_PROJECT_ID, now: T0 + MIN }).meters).toHaveLength(1);
+    });
+  });
+});
+
+describe("Voltage and gateways from the live check", () => {
+  it("keeps each meter's voltage from the same read, never an offline meter's, and links meters to their gateway once a day", async () => {
+    await withMetadataAsync(async (metadata) => {
+      const connector = {
+        projectId: TUYA_OFFICE_PROJECT_ID,
+        publishedDocument: { project: { timezone: "Asia/Singapore" } },
+        devices: [{ deviceId: "dev-a", sourceLabel: "A" }, { deviceId: "dev-b", sourceLabel: "B" }, { deviceId: "dev-c", sourceLabel: "C" }],
+        meterPoints: [
+          { meterPointId: "panel-a-total", sourceLabel: "A" },
+          { meterPointId: "panel-b-total", sourceLabel: "B" },
+          { meterPointId: "panel-c-meter-01", sourceLabel: "C" },
+        ],
+      } as unknown as EnergyTuyaProjectConnector;
+      const listSubDevices = vi.fn(async ({ gatewayId }: { gatewayId: string }) => (gatewayId === "gw-1" ? ["dev-a", "dev-b"] : []));
+      const poll = (at: number) => pollLiveReadings({
+        metadataStore: metadata, connector, now: () => at, listSubDevices,
+        readLatestEnergy: async () => [
+          { sourceLabel: "A", energyKwh: 10, voltage: { phases: [204.2], reportedAt: new Date(at - MIN).toISOString() } },
+          { sourceLabel: "B", energyKwh: 20, voltage: { phases: [229, 0, 231] } },
+          { sourceLabel: "C", energyKwh: 30, voltage: { phases: [180] } },
+        ],
+        listDevices: async () => [
+          { id: "gw-1", name: "Gateway 264F board", category: "wg2", online: true },
+          { id: "dev-a", online: true, sub: true },
+          { id: "dev-b", online: true, sub: true },
+          { id: "dev-c", online: false },
+        ],
+      });
+      await poll(T0);
+      await poll(T0 + 15 * MIN);
+
+      // C is offline: the 180 V the cloud still holds is from before, so it is neither shown nor judged.
+      expect(Object.fromEntries([...readLatestVoltages({ db: metadata.db, projectId: TUYA_OFFICE_PROJECT_ID, now: T0 + 16 * MIN })].map(([id, value]) => [id, value.volts]))).toEqual({
+        "panel-a-total": [204.2],
+        "panel-b-total": [229, 0, 231],
+      });
+      const samples = new EnergyIqLiveMeterStore(metadata.db).readVoltageSamples(TUYA_OFFICE_PROJECT_ID, new Date(T0 - MIN));
+      expect(samples.get("panel-a-total")?.map((sample) => sample.lowestVolts)).toEqual([204.2, 204.2]);
+      // A phase at 0 V is not wired, not low.
+      expect(samples.get("panel-b-total")?.at(-1)).toMatchObject({ lowestVolts: 229, lowestPhase: 0 });
+      expect(samples.get("panel-c-meter-01")?.at(-1)).toMatchObject({ lowestVolts: null, online: false });
+
+      expect([...readMeterGateways(metadata.db, TUYA_OFFICE_PROJECT_ID)].map(([id, gateway]) => [id, gateway.name])).toEqual([
+        ["panel-a-total", "Gateway 264F board"],
+        ["panel-b-total", "Gateway 264F board"],
+      ]);
+      // Asked once, not at every check.
+      expect(listSubDevices).toHaveBeenCalledTimes(1);
     });
   });
 });

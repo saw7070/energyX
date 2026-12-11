@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   canonicalTuyaUrl,
   createTuyaOpenApiClient,
+  parsePhaseVoltage,
   signTuyaRequest,
+  tuyaDeviceFieldNames,
 } from "./tuya-openapi-client.js";
 
 describe("Tuya OpenAPI Source Adapter", () => {
@@ -545,6 +547,143 @@ describe("Tuya OpenAPI Source Adapter", () => {
       ok: false,
       reason: "ENERGYIQ_TUYA_PROPERTY_REQUIRED:total_forward_energy",
     });
+  });
+
+  it("reads each meter's voltage in the same live request as its energy: cur_voltage by the model's scale, or each phase", async () => {
+    // Tuya's documented raw phase example: 08 80 | 00 03 E8 | 00 27 10 is 217.6 V, 1 A, 10 W.
+    const rawPhase = Buffer.from([0x08, 0x80, 0x00, 0x03, 0xe8, 0x00, 0x27, 0x10]).toString("base64");
+    const requested: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      requested.push(url);
+      if (url.includes("/token")) return json({ success: true, result: { access_token: "token-1", expire_time: 7_200 } });
+      if (url.includes("singlephase01/model")) {
+        return json({ success: true, result: { model: JSON.stringify({ properties: [
+          { code: "total_forward_energy", typeSpec: { type: "value", scale: 2, unit: "kWh" } },
+          { code: "cur_voltage", typeSpec: { type: "value", scale: 1, unit: "V" } },
+        ] }) } });
+      }
+      if (url.includes("threephase001/model")) {
+        return json({ success: true, result: { model: JSON.stringify({ properties: [
+          { code: "forward_energy_total", typeSpec: { type: "value", scale: 2, unit: "kW·h" } },
+          { code: "phase_a", typeSpec: { type: "raw" } },
+          { code: "phase_b", typeSpec: { type: "raw" } },
+          { code: "phase_c", typeSpec: { type: "raw" } },
+        ] }) } });
+      }
+      if (url.includes("/model")) {
+        return json({ success: true, result: { model: JSON.stringify({ properties: [{ code: "total_forward_energy", typeSpec: { scale: 2, unit: "kWh" } }] }) } });
+      }
+      if (url.includes("singlephase01/shadow")) {
+        return json({ success: true, result: { properties: [
+          { code: "total_forward_energy", value: 5000, time: 1_710_000_900_000 },
+          { code: "cur_voltage", value: 2305, time: 1_710_000_800_000 },
+        ] } });
+      }
+      if (url.includes("threephase001/shadow")) {
+        return json({ success: true, result: { properties: [
+          { code: "forward_energy_total", value: 120050, time: 1_710_000_900_000 },
+          { code: "phase_a", value: rawPhase, time: 1_710_000_850_000 },
+          { code: "phase_b", value: "{\"voltage\":219.1,\"electricCurrent\":1.0,\"power\":10.0}", time: 1_710_000_860_000 },
+        ] } });
+      }
+      return json({ success: true, result: { properties: [{ code: "total_forward_energy", value: 100, time: 1_710_000_900_000 }] } });
+    }) as unknown as typeof fetch;
+    const client = createTuyaOpenApiClient({ accessId: "client-id", accessSecret: "secret", fetch: fetchMock, sleep: async () => undefined });
+
+    const readings = await client.readLatestEnergy({ devices: [
+      { deviceId: "singlephase01", sourceLabel: "Lift" },
+      { deviceId: "threephase001", sourceLabel: "AHU 8B" },
+      { deviceId: "novoltage0001", sourceLabel: "Lights" },
+    ] });
+
+    expect(readings).toEqual([
+      { sourceLabel: "Lift", energyKwh: 50, reportedAt: "2024-03-09T16:15:00.000Z", voltage: { phases: [230.5], reportedAt: "2024-03-09T16:13:20.000Z" } },
+      { sourceLabel: "AHU 8B", energyKwh: 1200.5, reportedAt: "2024-03-09T16:15:00.000Z", voltage: { phases: [217.6, 219.1, null], reportedAt: "2024-03-09T16:14:20.000Z" } },
+      { sourceLabel: "Lights", energyKwh: 1, reportedAt: "2024-03-09T16:15:00.000Z" },
+    ]);
+    // One request per meter, as before: the voltage is asked for with the energy.
+    expect(requested.filter((url) => url.includes("/shadow/properties"))).toEqual([
+      expect.stringContaining("/singlephase01/shadow/properties?codes=total_forward_energy%2Ccur_voltage"),
+      expect.stringContaining("/threephase001/shadow/properties?codes=forward_energy_total%2Cphase_a%2Cphase_b%2Cphase_c"),
+      expect.stringContaining("/novoltage0001/shadow/properties?codes=total_forward_energy"),
+    ]);
+    expect(requested.find((url) => url.includes("/novoltage0001/shadow"))).not.toContain("%2C");
+  });
+
+  it("still reads the energy when Tuya refuses the voltage codes for a device, and stops asking for them", async () => {
+    const requested: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      requested.push(url);
+      if (url.includes("/token")) return json({ success: true, result: { access_token: "token-1", expire_time: 7_200 } });
+      if (url.includes("/model")) {
+        return json({ success: true, result: { model: JSON.stringify({ properties: [
+          { code: "total_forward_energy", typeSpec: { type: "value", scale: 2, unit: "kWh" } },
+          { code: "cur_voltage", typeSpec: { type: "value", scale: 1, unit: "V" } },
+        ] }) } });
+      }
+      if (url.includes("%2C")) return json({ success: false, code: "1109", msg: "param is illegal" });
+      return json({ success: true, result: { properties: [{ code: "total_forward_energy", value: 5000, time: 1_710_000_900_000 }] } });
+    }) as unknown as typeof fetch;
+    const client = createTuyaOpenApiClient({ accessId: "client-id", accessSecret: "secret", fetch: fetchMock, sleep: async () => undefined });
+    const devices = [{ deviceId: "singlephase01", sourceLabel: "Lift" }];
+
+    expect(await client.readLatestEnergy({ devices })).toEqual([{ sourceLabel: "Lift", energyKwh: 50, reportedAt: "2024-03-09T16:15:00.000Z" }]);
+    await client.readLatestEnergy({ devices });
+    expect(requested.filter((url) => url.includes("/shadow/properties")).map((url) => url.includes("%2C"))).toEqual([true, false, false]);
+  });
+
+  it("decodes a phase's voltage only from the two forms Tuya publishes, and nothing it would have to guess", () => {
+    expect(parsePhaseVoltage({ voltage: 231.4, electricCurrent: 2, power: 400 })).toBe(231.4);
+    expect(parsePhaseVoltage("{\"voltage\":\"229.8\",\"electricCurrent\":1}")).toBe(229.8);
+    expect(parsePhaseVoltage(Buffer.from([0x08, 0x80, 0x00, 0x03, 0xe8, 0x00, 0x27, 0x10]).toString("base64"))).toBe(217.6);
+    expect(parsePhaseVoltage(Buffer.from([0x07, 0xc6, 0, 0, 0, 0, 0, 0]).toString("base64"))).toBe(199);
+    // Other lengths (a different layout), garbage, and values that are no mains voltage are left unread.
+    expect(parsePhaseVoltage(Buffer.from([0x08, 0x80, 0x00, 0x03, 0xe8, 0x00]).toString("base64"))).toBeNull();
+    expect(parsePhaseVoltage(Buffer.from([0x08, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).toString("base64"))).toBeNull();
+    expect(parsePhaseVoltage(Buffer.from([0xff, 0xff, 0, 0, 0, 0, 0, 0]).toString("base64"))).toBeNull();
+    expect(parsePhaseVoltage("not a phase")).toBeNull();
+    expect(parsePhaseVoltage("{\"electricCurrent\":1}")).toBeNull();
+    expect(parsePhaseVoltage(230)).toBeNull();
+  });
+
+  it("keeps Tuya's sub-device flag and gateway on the device list, and lists a gateway's sub-devices", async () => {
+    const requested: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      requested.push(url);
+      if (url.includes("/token")) return json({ success: true, result: { access_token: "token-1", expire_time: 7_200 } });
+      if (url.includes("/sub-devices")) {
+        return json({ success: true, result: [
+          { id: "zigbeemeter01", name: "Lift", online: true, category: "zndb" },
+          { id: "zigbeemeter02", name: "Pump", online: false },
+          { id: "zigbeemeter01" },
+          { name: "no id" },
+          { id: "bad id!" },
+        ] });
+      }
+      return json({ success: true, result: [
+        { id: "gatewaydev001", name: "Gateway 264F board", category: "wg2", isOnline: true, sub: false },
+        { id: "zigbeemeter01", name: "Lift", category: "zndb", isOnline: true, sub: true, gateway_id: "gatewaydev001" },
+        { id: "wifimeter0001", name: "Main", category: "zndb", isOnline: true },
+      ] });
+    }) as unknown as typeof fetch;
+    const client = createTuyaOpenApiClient({ accessId: "client-id", accessSecret: "secret", fetch: fetchMock, sleep: async () => undefined });
+
+    expect(await client.listDevices()).toEqual([
+      { id: "gatewaydev001", name: "Gateway 264F board", category: "wg2", online: true, sub: false },
+      { id: "zigbeemeter01", name: "Lift", category: "zndb", online: true, sub: true, gatewayId: "gatewaydev001" },
+      { id: "wifimeter0001", name: "Main", category: "zndb", online: true },
+    ]);
+    // The field names the list gave stay beside each summary, not in it: a copy carries none.
+    const listed = await client.listDevices();
+    expect(tuyaDeviceFieldNames(listed[1]!)).toEqual(["id", "name", "category", "isOnline", "sub", "gateway_id"]);
+    expect(tuyaDeviceFieldNames({ ...listed[1]! })).toBeUndefined();
+    expect(JSON.stringify(listed)).not.toContain("isOnline");
+    expect(await client.listSubDevices!("gatewaydev001")).toEqual(["zigbeemeter01", "zigbeemeter02"]);
+    expect(requested.at(-1)).toContain("/v1.0/devices/gatewaydev001/sub-devices");
+    await expect(client.listSubDevices!("../other")).rejects.toThrow("ENERGYIQ_TUYA_DEVICE_ID_INVALID");
   });
 });
 

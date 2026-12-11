@@ -1,5 +1,5 @@
 "use client";
-import { Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { configApi, type EnergyOperationalPolicyConfigurationDto, type EnergyProjectSetupDto } from "../../../lib/config-api";
@@ -7,6 +7,7 @@ import { useEnergyIqAccess } from "../_components/energyiq-access";
 import { ReportProjectGate } from "../_components/report-project-gate";
 import { ReportSettingsButton } from "../_components/report-settings-dialog";
 import { ProjectConfigurationView } from "../_components/project-configuration-view";
+import { prefillFromSearch } from "../_components/site-changes-model";
 import { useMessages } from "../_components/energyiq-locale";
 import { facilityPageMessages } from "../_components/facility-messages";
 import { EnergyIcon } from "../_components/icons";
@@ -40,6 +41,9 @@ function Configuration({ projectId, readOnly, canEditFacility, canEditHours, can
   const [uploading, setUploading] = useState(false);
   // The bell's "daily update didn't finish" alert opens the Live connection straight away.
   const [connecting, setConnecting] = useState(() => searchParams.get("connection") === "live");
+  // A change to record from the Analysis savings plan (Savings tab): read once, then dropped from the address.
+  const [savingsPrefill] = useState(() => prefillFromSearch(searchParams));
+  const onSavingsPrefillUsed = useCallback(() => router.replace(`/energyiq/project-configuration?${new URLSearchParams({ projectId, tab: "savings" })}`, { scroll: false }), [router, projectId]);
   // Clear only when switching projects; a refresh keeps the current tab and message on screen.
   useEffect(() => { setData(null); }, [projectId]);
   useEffect(() => {
@@ -67,7 +71,7 @@ function Configuration({ projectId, readOnly, canEditFacility, canEditHours, can
     {uploading && <FacilityDialog id="upload-data" title={t("uploadTitle")} intro={t("uploadIntro")} onClose={() => setUploading(false)}><SmartImportPanel projectId={projectId} onChanged={() => setRefresh(value => value + 1)} /></FacilityDialog>}
     {connecting && <FacilityDialog id="live-connection" title={t("liveTitle")} intro={t("liveIntro")} onClose={() => setConnecting(false)}><div className="space-y-4"><LiveConnectionPanel projectId={projectId} canAddMeters={canEditFacility && isAdmin} onChanged={() => setRefresh(value => value + 1)} /><MeterAlertRecipients projectId={projectId} /></div></FacilityDialog>}
     {failed ? <p role="alert">{t("loadFailed")}</p> : !data ? <p role="status">{t("loading")}</p> : <>
-      <ProjectConfigurationView initialTab={initialTab} initialMeter={searchParams.get("meter") ?? undefined} onTabChange={(tab, extra) => router.replace(`/energyiq/project-configuration?${new URLSearchParams({ projectId, tab, ...extra })}`, { scroll: false })} onPolicyChange={() => setRefresh(value => value + 1)} projectId={projectId} canEditPolicies={canEditHours} canEditSetup={canEditFacility} canEditNotes={canEditNotes} advisorEdit={isAdmin} canSetCountry={isAdmin} readOnly={readOnly} setup={data.setup} notes={data.notes} policies={data.policies} />
+      <ProjectConfigurationView initialTab={initialTab} initialMeter={searchParams.get("meter") ?? undefined} onTabChange={(tab, extra) => router.replace(`/energyiq/project-configuration?${new URLSearchParams({ projectId, tab, ...extra })}`, { scroll: false })} onPolicyChange={() => setRefresh(value => value + 1)} projectId={projectId} canEditPolicies={canEditHours} canEditSetup={canEditFacility} canEditNotes={canEditNotes} advisorEdit={isAdmin} canSetCountry={isAdmin} readOnly={readOnly} setup={data.setup} notes={data.notes} policies={data.policies} savingsPrefill={savingsPrefill} onSavingsPrefillUsed={onSavingsPrefillUsed} />
     </>}
   </section>;
 }
