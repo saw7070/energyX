@@ -126,7 +126,7 @@
     "typescript": "^5.8.0",
     "typescript-eslint": "^8.74.0",
     "vitest": "^3.2.6",
-    "write-excel-file": "^4.1.1"
+    "write-excel-file": "^4.1.9"
   },
   "dependencies": {
     "@ag-ui/client": "^0.0.57",
@@ -145,7 +145,7 @@
     "read-excel-file": "^9.3.14",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "rxjs": "7.8.1",
+    "rxjs": "7.8.2",
     "zod": "^4.6.7"
   },
   "overrides": {

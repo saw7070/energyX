@@ -10,7 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@copilotkit/react-core": "1.60.1",
+    "@copilotkit/react-core": "1.91.0",
     "@datafoundry/contracts": "0.2.0",
     "@datafoundry/site-report": "0.2.0",
     "next": "^15.5.28",
