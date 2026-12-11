@@ -22,15 +22,16 @@ describe("Meter gateways", () => {
       meter("zigbeemeter01", { name: "Lift L17", sub: true, productName: "Smart Meter" }),
       meter("zigbeemeter02", { name: "Pump room", productName: "Smart Meter" }),
       { id: "otherdevice01", name: "Office gateway", category: "dj", online: true, productName: "Zigbee Hub Pro" },
+      gateway("gatewaydev009", "Riser gateway", { sub: true, productName: "多模网关" }),
     ];
     const details = gatewayLookupDetails({ projectId: SITE, devices, bound: new Set(["zigbeemeter01", "zigbeemeter02", "wifimeter0001"]), candidates: 0, calls: 0, canAskGateways: true });
     expect(details).toMatchObject({
-      project_id: SITE, devices: 3, meters_bound: 3, meters_listed: 2,
-      categories: { zndb: 2, dj: 1 }, meter_categories: { zndb: 2 }, meter_sub: { true: 1, missing: 1 },
-      gateway_named: 0, other_products: ["Zigbee Hub Pro"], gateway_candidates: 0, sub_device_calls: 0, can_ask_gateways: true,
+      project_id: SITE, devices: 4, meters_bound: 3, meters_listed: 2,
+      categories: { zndb: 2, dj: 1, wg2: 1 }, meter_categories: { zndb: 2 }, meter_sub: { true: 1, missing: 1 }, gateway_sub: { true: 1 },
+      gateway_named: 0, other_products: ["Zigbee Hub Pro", "多模网关"], gateway_candidates: 0, sub_device_calls: 0, can_ask_gateways: true,
     });
     const text = JSON.stringify(details);
-    for (const secret of ["zigbeemeter01", "zigbeemeter02", "otherdevice01", "Lift L17", "Pump room", "Office gateway"]) expect(text).not.toContain(secret);
+    for (const secret of ["zigbeemeter01", "zigbeemeter02", "otherdevice01", "gatewaydev009", "Lift L17", "Pump room", "Office gateway", "Riser gateway"]) expect(text).not.toContain(secret);
   });
 
   it("links each meter to the gateway Tuya names on the device list, without asking for sub-devices", async () => {
@@ -88,6 +89,27 @@ describe("Meter gateways", () => {
       expect(await refresh(T0 + 15 * 60_000)).toEqual({ refreshed: false, linked: 0, calls: 0 });
       expect(await refresh(T0 + GATEWAY_LINK_REFRESH_MS)).toMatchObject({ refreshed: true });
       expect(listSubDevices).toHaveBeenCalledTimes(4);
+    });
+  });
+
+  it("asks gateways that Tuya's list marks as sub-devices, by category first, then by product name", async () => {
+    await withDb(async (db) => {
+      // As on the first live sites: every wg2 gateway comes with `sub: true`, like the meters behind it.
+      const subDevices: Record<string, string[]> = { gatewaydev001: [], gatewaydev002: ["zigbeemeter01"], namedhub0001: ["zigbeemeter02"] };
+      const listSubDevices = vi.fn(async (id: string) => subDevices[id] ?? []);
+      const devices = [
+        { id: "namedhub0001", name: "Lobby hub", category: "qt", productName: "MW805Z Gateway", online: true, sub: true },
+        gateway("gatewaydev001", "Spare gateway", { sub: true, productName: "多模网关" }),
+        gateway("gatewaydev002", "Level 17 gateway", { sub: true, productName: "多模工程网关" }),
+        { id: "plainplug001", name: "Kettle plug", category: "cz", productName: "Smart Plug", online: true, sub: true },
+        meter("zigbeemeter01", { sub: true }),
+        meter("zigbeemeter02", { sub: true }),
+      ];
+      expect(await refreshGatewayLinks({ db, projectId: SITE, bindings: bindings.slice(0, 2), devices, listSubDevices, now: T0 }))
+        .toEqual({ refreshed: true, linked: 2, calls: 3 });
+      expect(listSubDevices.mock.calls.map(([id]) => id)).toEqual(["gatewaydev001", "gatewaydev002", "namedhub0001"]);
+      expect(readMeterGateways(db, SITE).get("lift")).toMatchObject({ name: "Level 17 gateway" });
+      expect(readMeterGateways(db, SITE).get("pump")).toMatchObject({ name: "Lobby hub" });
     });
   });
 
