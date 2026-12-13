@@ -210,6 +210,30 @@ test("packages the complete builtin skill resource tree required by API bootstra
   }
 });
 
+test("packages the API's runtime assets (PDF fonts) when the source has them", async (t) => {
+  const sourceDir = await createFixture();
+  const outputDir = await mkdtemp(path.join(tmpdir(), "energyiq-artifact-api-assets-"));
+  t.after(() => Promise.all([
+    rm(sourceDir, { recursive: true, force: true }),
+    rm(outputDir, { recursive: true, force: true }),
+  ]));
+  const fontBody = Buffer.from([0x4f, 0x54, 0x54, 0x4f, 0x00, 0x01, 0xff]);
+  await writeFixtureFile(sourceDir, "apps/api/assets/fonts/NotoSansSC-Regular.otf", fontBody);
+  await writeFixtureFile(sourceDir, "apps/api/assets/fonts/OFL-NotoSansSC.txt", "SIL Open Font License\n");
+
+  const result = await packFixture(sourceDir, outputDir);
+  const verified = await verifyReleaseArtifact({
+    artifactPath: result.artifactPath,
+    manifestPath: result.manifestPath,
+    checksumPath: result.checksumPath,
+    includeEntries: true,
+  });
+  const archived = new Map(verified.entries.map((entry) => [entry.path, entry.body]));
+
+  assert.deepEqual(archived.get("apps/api/assets/fonts/NotoSansSC-Regular.otf"), fontBody);
+  assert.equal(archived.get("apps/api/assets/fonts/OFL-NotoSansSC.txt")?.toString("utf8"), "SIL Open Font License\n");
+});
+
 test("packages the complete Shared Storage backup payload required by the production Runbook", async (t) => {
   const sourceDir = await createFixture();
   const outputDir = await mkdtemp(path.join(tmpdir(), "energyiq-artifact-backup-payload-"));

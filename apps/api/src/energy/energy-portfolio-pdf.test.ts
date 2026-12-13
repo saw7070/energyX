@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { extractText, getDocumentProxy } from "unpdf";
 
 import type { Portfolio, PortfolioSite } from "./energy-portfolio.js";
-import { keyPoints, pdfText, portfolioPdfFileName, renderPortfolioPdf } from "./energy-portfolio-pdf.js";
+import { keyPoints, portfolioPdfFileName, renderPortfolioPdf } from "./energy-portfolio-pdf.js";
+import { pdfText } from "./energy-pdf-fonts.js";
 
 const SG_FACTOR: PortfolioSite["carbonFactor"] = {
   kgCo2ePerKwh: 0.402,
@@ -157,7 +158,7 @@ const textOf = async (pdf: Buffer): Promise<{ totalPages: number; text: string }
 const pageCount = (pdf: Buffer): number => pdf.toString("latin1").match(/\/Type \/Page(?!s)/gu)?.length ?? 0;
 
 describe("portfolio PDF", () => {
-  it("renders a report with every section and safe text for names the built-in font cannot draw", async () => {
+  it("renders a report with every section, drawing Chinese names in the bundled font", async () => {
     const pdf = await renderPortfolioPdf(threeSites(), { frequencyLabel: "Monthly report" });
 
     expect(pdf.subarray(0, 5).toString("latin1")).toBe("%PDF-");
@@ -173,7 +174,7 @@ describe("portfolio PDF", () => {
       "Generated 1 Oct 2026",
       "Sites compared",
       "Raffles Place HQ",
-      "??? Office",
+      "吉隆坡 Office",
       "No readings for this period",
       "S$13,410.22",
       "RM9,870.50",
@@ -182,7 +183,7 @@ describe("portfolio PDF", () => {
       "Compared on kWh: the electricity price is not set",
       "Key points",
       "Raffles Place HQ used the most energy",
-      "1 site over budget (Raffles Place HQ); 1 site heading over (??? Office)",
+      "1 site over budget (Raffles Place HQ); 1 site heading over (吉隆坡 Office)",
       "Emission factors used",
       "Energy Market Authority, Singapore Energy Statistics",
       "0.402",
@@ -195,7 +196,13 @@ describe("portfolio PDF", () => {
     ]) {
       expect(text).toContain(expected);
     }
-    expect(text).not.toContain("吉隆坡");
+    expect(text).not.toContain("?");
+    expect(pdf.toString("latin1")).toContain("NotoSansSC");
+  });
+
+  it("embeds no extra font when every name is Western", async () => {
+    const pdf = await renderPortfolioPdf(manySites(3));
+    expect(pdf.toString("latin1")).not.toContain("NotoSansSC");
   });
 
   it("repeats the table header and numbers the pages when the sites run over several pages", async () => {
@@ -254,8 +261,9 @@ describe("portfolio PDF file name", () => {
 });
 
 describe("PDF text", () => {
-  it("keeps what Helvetica can draw and marks everything else", () => {
-    expect(pdfText("吉隆坡 Office")).toBe("??? Office");
+  it("keeps what Helvetica or the Chinese font can draw and marks everything else", () => {
+    expect(pdfText("吉隆坡 Office")).toBe("吉隆坡 Office");
+    expect(pdfText("서울 Office")).toBe("?? Office");
     expect(pdfText("Café Zürich – O’Brien")).toBe("Café Zürich – O’Brien");
     expect(pdfText("Site 🌿")).toBe("Site ?");
     expect(pdfText("Line\none")).toBe("Line one");

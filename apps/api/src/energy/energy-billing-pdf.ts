@@ -2,14 +2,15 @@ import PDFDocument from "pdfkit";
 import type { EnergyIqBillingInvoice } from "@datafoundry/metadata";
 
 import type { BillingInvoiceDetails } from "./energy-billing.js";
-import { pdfText } from "./energy-portfolio-pdf.js";
+import { pdfFace, pdfFont, pdfRaise, pdfText, pdfTextFor, registerPdfFonts } from "./energy-pdf-fonts.js";
 
 /**
  * Tenant invoices as A4 PDFs: the issuer's logo and details, who is billed and for which days, their share of the
  * room and of any common areas, the free allowance, what is charged at which price, and the total. A draft or void
  * invoice is marked across the page. Several invoices can go in one PDF, one per page.
  *
- * Like the portfolio report, only the built-in Helvetica is used, so names go through pdfText().
+ * Like the portfolio report, text is drawn in Helvetica, or in the bundled Chinese font when it holds Chinese
+ * (energy-pdf-fonts.ts), and every name goes through pdfText().
  */
 
 const MARGIN = 48;
@@ -34,6 +35,7 @@ export const renderBillingInvoicesPdf = async (invoices: readonly EnergyIqBillin
     doc.on("end", () => resolve(Buffer.concat(chunks)));
     doc.on("error", reject);
   });
+  registerPdfFonts(doc);
   const logo = logoBuffer(issuer.logoDataUrl);
   for (const invoice of invoices) {
     doc.addPage();
@@ -151,7 +153,9 @@ const drawInvoice = (doc: PDFKit.PDFDocument, invoice: EnergyIqBillingInvoice, l
   if (missing.size > 0) notes.push(`No readings came in on ${missing.size} ${missing.size === 1 ? "day" : "days"}, so no use is charged for ${missing.size === 1 ? "it" : "them"}.`);
   if (details.paymentNote) notes.push(details.paymentNote);
   for (const note of notes) {
-    const height = doc.font("Helvetica").fontSize(9).heightOfString(pdfText(note), { width: CONTENT_WIDTH });
+    const shown = pdfText(note);
+    const face = pdfFace(shown);
+    const height = doc.font(pdfFont(face)).fontSize(9).heightOfString(pdfTextFor(shown, face), { width: CONTENT_WIDTH });
     text(doc, note, MARGIN, y, { size: 9, color: COLOR.muted, width: CONTENT_WIDTH, wrap: true });
     y += height + 6;
   }
@@ -174,8 +178,10 @@ const text = (
   y: number,
   options: { size: number; bold?: boolean; color?: string; width: number; align?: "left" | "right" | "center"; wrap?: boolean },
 ): void => {
-  doc.font(options.bold ? "Helvetica-Bold" : "Helvetica").fontSize(options.size).fillColor(options.color ?? COLOR.ink)
-    .text(pdfText(value), x, y, {
+  const shown = pdfText(value);
+  const face = pdfFace(shown);
+  doc.font(pdfFont(face, options.bold)).fontSize(options.size).fillColor(options.color ?? COLOR.ink)
+    .text(pdfTextFor(shown, face), x, y - pdfRaise(face, options.size), {
       width: options.width,
       align: options.align ?? "left",
       ...(options.wrap ? {} : { lineBreak: false, ellipsis: true, height: options.size * 1.3 }),
