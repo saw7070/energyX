@@ -184,6 +184,21 @@ const withSavedDeviceList = (node: EnergyProjectSetupNodeDto, devices: DeviceLis
 const slug = (value: string): string => value.toLocaleLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "") || "device";
 
 /**
+ * Hands out ids not yet in `taken`, adding "-2", "-3" … to a base that is already used, as the API's live-connection
+ * setup does. Labels with no Latin letters or digits (e.g. Chinese meter names) all slug to "device", and labels such as
+ * "Room A" and "Room-A" slug alike, so ids built from labels must be made unique.
+ */
+const uniqueIds = (taken: Iterable<string> = []): ((base: string) => string) => {
+  const used = new Set(taken);
+  return (base) => {
+    let id = base;
+    for (let suffix = 2; used.has(id); suffix += 1) id = `${base}-${suffix}`;
+    used.add(id);
+    return id;
+  };
+};
+
+/**
  * Builds the complete setup for uploaded readings: a board, one location per device, named meters and
  * confirmed official routes. For a project that is already set up, only new device labels are added.
  */
@@ -227,10 +242,11 @@ export const buildSmartSetup = (input: {
     const board: EnergyProjectSetupNodeDto = withSavedDeviceList({
       id: `${pid}${BOARD_NODE_SUFFIX}`, tier_definition_id: boardTier.id, name: names.board, sort_order: 0, metadata_status: "provisional",
     }, devices);
+    const circuitId = uniqueIds([board.id]);
     const circuits = labels.filter((label) => label !== totalLabel).map((label, index): EnergyProjectSetupNodeDto => {
       const equipment = devicesByCode.get(key(label));
       return {
-        id: `${pid}-smart-circuit-${slug(label)}`, tier_definition_id: circuitTier.id, parent_id: board.id, name: label, sort_order: index,
+        id: circuitId(`${pid}-smart-circuit-${slug(label)}`), tier_definition_id: circuitTier.id, parent_id: board.id, name: label, sort_order: index,
         metadata_status: "provisional", ...(equipment ? { metadata: { equipment } } : {}),
       };
     });
@@ -286,24 +302,26 @@ export const buildSmartSetup = (input: {
   const newLabels: string[] = [];
   const unplacedLabels: string[] = [];
   const hasOfficialTotal = hasSmartTotal || rows.some((row) => row.meter_role === "total" && row.aggregation_usage === "official");
+  const nodeId = uniqueIds(nodes.map((node) => node.id));
+  const rowId = uniqueIds(rows.map((row) => row.id));
   for (const label of labels) {
     const existing = existingByLabel.get(key(label));
     if (existing) continue;
     newLabels.push(label);
     const matchingNode = nodes.find((node) => key(node.name) === key(label));
     const target = matchingNode ?? (smartBoard ? {
-      id: `${pid}-smart-circuit-${slug(label)}`, tier_definition_id: circuitTierId, parent_id: smartBoard.id, name: label,
+      id: nodeId(`${pid}-smart-circuit-${slug(label)}`), tier_definition_id: circuitTierId, parent_id: smartBoard.id, name: label,
       sort_order: nodes.length, metadata_status: "provisional" as const,
       ...(devicesByCode.has(key(label)) ? { metadata: { equipment: devicesByCode.get(key(label)) } } : {}),
     } : undefined);
     if (!target) {
       unplacedLabels.push(label);
-      rows.push({ id: `mapping-${slug(label)}-${rows.length + 1}`, source_label: label, scope_id: "", display_name: displayNameFor(label), resource: "electricity", category: categoryFor(label, devicesByCode.get(key(label))), coverage: "partial", meter_role: "component", aggregation_usage: "excluded" });
+      rows.push({ id: rowId(`mapping-${slug(label)}-${rows.length + 1}`), source_label: label, scope_id: "", display_name: displayNameFor(label), resource: "electricity", category: categoryFor(label, devicesByCode.get(key(label))), coverage: "partial", meter_role: "component", aggregation_usage: "excluded" });
       continue;
     }
     if (!matchingNode) nodes.push(target);
     rows.push({
-      id: `mapping-${slug(label)}-${rows.length + 1}`, source_label: label, scope_id: target.id, navigation_scope_id: target.id,
+      id: rowId(`mapping-${slug(label)}-${rows.length + 1}`), source_label: label, scope_id: target.id, navigation_scope_id: target.id,
       display_name: displayNameFor(label), resource: "electricity", category: categoryFor(label, devicesByCode.get(key(label))),
       coverage: "partial", meter_role: "component", aggregation_usage: smartBoard || !hasOfficialTotal ? "official" : "excluded",
     });
@@ -376,13 +394,7 @@ const buildAreaSetup = (input: {
     const group = groupKey(label);
     if (group && !areaNames.has(group)) areaNames.set(group, input.areaByLabel.get(key(label))!);
   }
-  const usedIds = new Set<string>();
-  const uniqueId = (base: string): string => {
-    let id = base;
-    for (let suffix = 2; usedIds.has(id); suffix += 1) id = `${base}-${suffix}`;
-    usedIds.add(id);
-    return id;
-  };
+  const uniqueId = uniqueIds([`${pid}${BOARD_NODE_SUFFIX}`]);
   const groups = [...areaNames.entries()]
     .sort((left, right) => left[1].localeCompare(right[1], undefined, { numeric: true }))
     .map(([group, name]) => ({ group, name, id: uniqueId(`${pid}${AREA_NODE_INFIX}${slug(name)}`) }));
@@ -397,7 +409,7 @@ const buildAreaSetup = (input: {
   const circuits = input.labels.map((label, index): EnergyProjectSetupNodeDto => {
     const equipment = input.devicesByCode.get(key(label));
     return {
-      id: `${pid}-smart-circuit-${slug(label)}`, tier_definition_id: circuitTier.id, parent_id: parentOf.get(groupKey(label))!, name: label,
+      id: uniqueId(`${pid}-smart-circuit-${slug(label)}`), tier_definition_id: circuitTier.id, parent_id: parentOf.get(groupKey(label))!, name: label,
       sort_order: index, metadata_status: "provisional", ...(equipment ? { metadata: { equipment } } : {}),
     };
   });
