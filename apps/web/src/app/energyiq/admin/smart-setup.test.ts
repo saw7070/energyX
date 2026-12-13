@@ -111,6 +111,20 @@ describe("smart setup for a new project", () => {
     expect(categories).toEqual({ B4B: "other", "DB1 Lighting": "light", "Aircon 1": "aircon" });
   });
 
+  it("gives meters named only in Chinese, or named alike, their own locations", () => {
+    const labels = ["洗衣房", "走廊照明", "公共走廊照明", "Room A", "Room-A"];
+    const plan = buildSmartSetup({ document: emptyDocument(), projectId: "p", labels, devices: [] });
+    const circuits = plan.document.nodes.filter((node) => node.parent_id);
+    expect(circuits.map((node) => node.name).sort()).toEqual([...labels].sort());
+    expect(new Set(circuits.map((node) => node.id)).size).toBe(labels.length);
+    expect(circuits.map((node) => node.id)).toEqual(expect.arrayContaining(["p-smart-circuit-device", "p-smart-circuit-device-2", "p-smart-circuit-device-3", "p-smart-circuit-room-a", "p-smart-circuit-room-a-2"]));
+    // Every meter still points at the location named after it.
+    const rows = plan.document.meter_mapping!.rows;
+    for (const row of rows) expect(circuits.find((node) => node.id === row.scope_id)?.name).toBe(row.source_label);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(labels.length);
+    expect(blockingIssues(plan.document)).toEqual([]);
+  });
+
   it("adds circuits up to the site total when there is no incoming meter", () => {
     const plan = buildSmartSetup({ document: emptyDocument(), projectId: "p", labels: ["A18P", "B2R"], devices: [] });
     expect(plan.totalLabel).toBeUndefined();
@@ -169,6 +183,17 @@ describe("smart setup grouped by block or area", () => {
     expect(later.rows.find((row) => row.sourceLabel === "264F Lighting L1")?.displayName).toBe("264F Lighting L1 · Lift lobby light ×4");
   });
 
+  it("gives meters named only in Chinese their own locations within a block", () => {
+    const chinese = ["洗衣房", "走廊照明", "水泵房"];
+    const plan = buildSmartSetup({
+      document: emptyDocument(), projectId: "p", labels: chinese, areas: { "洗衣房": "A 座", "走廊照明": "A 座" }, devices: [],
+    });
+    const circuits = plan.document.nodes.filter((node) => node.parent_id);
+    expect(new Set(circuits.map((node) => node.id)).size).toBe(chinese.length);
+    for (const row of plan.document.meter_mapping!.rows) expect(circuits.find((node) => node.id === row.scope_id)?.name).toBe(row.source_label);
+    expect(blockingIssues(plan.document)).toEqual([]);
+  });
+
   it("builds the usual single board when no label has an area", () => {
     const plain = buildSmartSetup({ document: emptyDocument(), projectId: "p", labels: ELITE_LABELS, devices: [] });
     const withEmptyAreas = buildSmartSetup({ document: emptyDocument(), projectId: "p", labels: ELITE_LABELS, devices: [], areas: { A18P: "  ", Other: "264E" } });
@@ -202,6 +227,18 @@ describe("smart setup for an existing project", () => {
     expect(rows.find((row) => row.source_label === "A18P")?.category).toBe("other");
     // An existing meter that still had its raw code picks up the name from the list.
     expect(plan.rows.find((row) => row.sourceLabel === "A18P")?.displayName).toBe("A18P · Coffee machine, Warmer machine");
+    expect(blockingIssues(plan.document)).toEqual([]);
+  });
+
+  it("adds a meter named only in Chinese next to one already set up", () => {
+    const first = buildSmartSetup({ document: emptyDocument(), projectId: "p", labels: ["洗衣房"], devices: [] });
+    const plan = buildSmartSetup({ document: first.document, projectId: "p", labels: ["洗衣房", "走廊照明"], devices: [] });
+    expect(plan.newLabels).toEqual(["走廊照明"]);
+    expect(plan.rows.find((row) => row.sourceLabel === "走廊照明")).toMatchObject({ status: "new", location: "走廊照明" });
+    const ids = plan.document.nodes.map((node) => node.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    // The meter already set up keeps its location.
+    expect(plan.document.nodes.find((node) => node.name === "洗衣房")!.id).toBe(first.document.nodes.find((node) => node.name === "洗衣房")!.id);
     expect(blockingIssues(plan.document)).toEqual([]);
   });
 
