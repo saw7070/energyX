@@ -1,22 +1,31 @@
 import PDFDocument from "pdfkit";
 
 import type { Portfolio, PortfolioBudgetStatus, PortfolioSite } from "./energy-portfolio.js";
+import { type PdfFace, pdfFace, pdfFont, pdfRaise, pdfText, pdfTextFor, registerPdfFonts } from "./energy-pdf-fonts.js";
 
 /**
  * The portfolio as a printable A4 report for people who will not open the app: a branded cover band, the headline
  * figures and what stands out, every site side by side, their monthly budgets, and the carbon method and factors a
  * sustainability report has to cite.
  *
- * Only the PDF's built-in Helvetica is used, so nothing has to be shipped or embedded. It can draw Western European
- * characters only, so every customer-supplied name goes through pdfText(), which shows "?" for anything else rather
- * than a broken glyph.
+ * Text is drawn in the built-in Helvetica, and text with Chinese in the bundled Chinese font (energy-pdf-fonts.ts).
+ * Every customer-supplied name goes through pdfText(), which shows "?" for what neither font can draw rather than a
+ * broken glyph.
  */
 
 export type PortfolioPdfOptions = { title?: string; frequencyLabel?: string };
 
 type Doc = PDFKit.PDFDocument;
 type Align = "left" | "right" | "center";
-type TextStyle = { size: number; bold?: boolean; color?: string; /** Extra space between letters, in points. */ tracking?: number };
+type TextStyle = {
+  size: number;
+  bold?: boolean;
+  color?: string;
+  /** Extra space between letters, in points. */
+  tracking?: number;
+  /** The font face; by default the one the text itself needs. Set for lines measured together as one paragraph. */
+  face?: PdfFace;
+};
 type WriteOptions = TextStyle & { width?: number; align?: Align; /** Smallest font size to shrink to before clipping. */ shrink?: number };
 
 const COLOR = {
@@ -100,6 +109,7 @@ export const renderPortfolioPdf = async (portfolio: Portfolio, options: Portfoli
     doc.on("error", reject);
   });
 
+  registerPdfFonts(doc);
   const writer = new ReportWriter(doc);
   drawCover(writer, portfolio, title, options.frequencyLabel === undefined ? undefined : pdfText(options.frequencyLabel));
   drawSummary(writer, portfolio);
@@ -128,20 +138,6 @@ export const portfolioPdfFileName = (portfolio: Portfolio): string => {
   return `EnergyX-${slug}-${day(portfolio.period.from)}-to-${day(portfolio.period.to)}.pdf`;
 };
 
-/** Characters the built-in fonts' WinAnsi encoding has beyond Latin-1 (curly quotes, dashes, euro and so on). */
-const WIN_ANSI_EXTRAS = new Set("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ");
-
-/** Keeps what Helvetica can draw (printable Latin-1 and the WinAnsi extras); anything else becomes "?". */
-export const pdfText = (value: string): string => {
-  let text = "";
-  for (const char of value.normalize("NFC")) {
-    const code = char.codePointAt(0) ?? 0;
-    if (code === 0x09 || code === 0x0a || code === 0x0d) text += " ";
-    else if ((code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xff) || WIN_ANSI_EXTRAS.has(char)) text += char;
-    else text += "?";
-  }
-  return text;
-};
 
 /**
  * Draws top-down with an explicit cursor. All text is placed with lineBreak off, so pdfkit never adds a page on its
@@ -175,22 +171,25 @@ class ReportWriter {
     this.y = PAGE_TOP;
   }
 
-  font(style: TextStyle): void {
-    this.doc.font(style.bold ? "Helvetica-Bold" : "Helvetica").fontSize(style.size);
+  /** Sets the font for `text` (or for `style.face`) and returns that face. */
+  font(style: TextStyle, text = ""): PdfFace {
+    const face = style.face ?? pdfFace(text);
+    this.doc.font(pdfFont(face, style.bold)).fontSize(style.size);
+    return face;
   }
 
   measure(value: string, style: TextStyle): number {
-    this.font(style);
-    return this.doc.widthOfString(value, { characterSpacing: style.tracking ?? 0 });
+    const face = this.font(style, value);
+    return this.doc.widthOfString(pdfTextFor(value, face), { characterSpacing: style.tracking ?? 0 });
   }
 
   /** One line of text with its cap top at `y`; clipped with an ellipsis (or first shrunk) to fit `width`. */
   write(value: string, x: number, y: number, options: WriteOptions): number {
     const { doc } = this;
-    this.font(options);
+    const face = this.font(options, value);
     const spacing = { characterSpacing: options.tracking ?? 0 };
     let size = options.size;
-    let text = value;
+    let text = pdfTextFor(value, face);
     if (options.width !== undefined) {
       if (options.shrink !== undefined) {
         while (size > options.shrink && doc.widthOfString(text, spacing) > options.width) {
@@ -205,7 +204,7 @@ class ReportWriter {
       ? 0
       : options.align === "right" ? options.width - textWidth : (options.width - textWidth) / 2;
     // A shrunk line keeps the baseline of the size it was asked for.
-    doc.fillColor(options.color ?? COLOR.ink).text(text, x + offset, y + (options.size - size) * ASCENT, { lineBreak: false, ...spacing });
+    doc.fillColor(options.color ?? COLOR.ink).text(text, x + offset, y + (options.size - size) * ASCENT - pdfRaise(face, size), { lineBreak: false, ...spacing });
     return textWidth;
   }
 
@@ -243,17 +242,19 @@ class ReportWriter {
   /** Wrapped text across `width`, breaking pages between lines. */
   paragraph(text: string, style: TextStyle, indent = 0, width = this.width - indent): void {
     const lineHeight = style.size * 1.5;
-    this.font(style);
-    for (const line of wrap(this.doc, text, width)) {
+    // Every line is drawn in the face the paragraph was measured in.
+    const face = this.font(style, text);
+    for (const line of wrap(this.doc, pdfTextFor(text, face), width)) {
       this.room(lineHeight);
-      this.write(line, this.left + indent, this.y, style);
+      this.write(line, this.left + indent, this.y, { ...style, face });
       this.y += lineHeight;
     }
   }
 
+  /** `text` wrapped to `width`; draw the lines with `{ ...style, face: this.font(style, text) }` so they fit. */
   lines(text: string, style: TextStyle, width: number): string[] {
-    this.font(style);
-    return wrap(this.doc, text, width);
+    const face = this.font(style, text);
+    return wrap(this.doc, pdfTextFor(text, face), width);
   }
 }
 
@@ -422,9 +423,9 @@ const drawKeyPoints = (writer: ReportWriter, portfolio: Portfolio): void => {
   if (!points.length) return;
   const style: TextStyle = { size: 8.8, color: COLOR.body };
   const textWidth = writer.width - 44;
-  const wrapped = points.map((point) => writer.lines(point, style, textWidth));
+  const wrapped = points.map((point) => ({ lines: writer.lines(point, style, textWidth), style: { ...style, face: pdfFace(point) } }));
   const lineHeight = 13;
-  const height = 38 + wrapped.reduce((sum, lines) => sum + lines.length * lineHeight + 4, 0);
+  const height = 38 + wrapped.reduce((sum, point) => sum + point.lines.length * lineHeight + 4, 0);
   writer.y += 18;
   writer.room(height);
   const top = writer.y;
@@ -432,10 +433,10 @@ const drawKeyPoints = (writer: ReportWriter, portfolio: Portfolio): void => {
   writer.doc.roundedRect(writer.left, top, 4, height, 2).fill(COLOR.brandSoft);
   writer.write("Key points", writer.left + 20, top + 14, { size: 10, bold: true, color: COLOR.brand });
   let y = top + 34;
-  for (const lines of wrapped) {
+  for (const point of wrapped) {
     writer.doc.circle(writer.left + 24, y + 3, 2).fill(COLOR.brandSoft);
-    for (const line of lines) {
-      writer.write(line, writer.left + 34, y, style);
+    for (const line of point.lines) {
+      writer.write(line, writer.left + 34, y, point.style);
       y += lineHeight;
     }
     y += 4;
@@ -740,13 +741,13 @@ const drawChrome = (writer: ReportWriter, title: string, workspace: string): voi
       const y = 30;
       doc.roundedRect(writer.left, y - 1, 8, 8, 2).fill(COLOR.brand);
       writer.write("EnergyX", writer.left + 12, y, { size: 8, bold: true, color: COLOR.brand });
-      writer.font({ size: 7.5 });
+      writer.font({ size: 7.5 }, workspace);
       writer.write(`${title} · ${clip(doc, workspace, 220)}`, writer.left, y + 0.5, { size: 7.5, color: COLOR.muted, width: writer.width, align: "right" });
       writer.line(y + 15, COLOR.rule, 0.75);
     }
     const footerY = doc.page.height - MARGIN + 8;
     writer.line(footerY - 9, COLOR.rule, 0.75);
-    writer.font({ size: 7.2 });
+    writer.font({ size: 7.2 }, workspace);
     writer.write(`Prepared for ${clip(doc, workspace, 260)} by EnergyX`, writer.left, footerY, { size: 7.2, color: COLOR.faint, width: writer.width * 0.7 });
     writer.write(`Page ${index + 1} of ${range.count}`, writer.left, footerY, { size: 7.2, bold: true, color: COLOR.muted, width: writer.width, align: "right" });
   }

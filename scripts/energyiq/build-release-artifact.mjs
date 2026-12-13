@@ -39,6 +39,10 @@ const RELEASE_HOST_REQUIRED_FILES = [
 const API_BOOTSTRAP_RESOURCE_ROOTS = [
   "packages/skills/builtin",
 ];
+// Files the API reads at runtime from beside its code, packed when present (fonts for PDFs).
+const API_OPTIONAL_RESOURCE_ROOTS = [
+  "apps/api/assets",
+];
 const FORBIDDEN_SEGMENTS = new Set([
   ".git",
   "acceptance",
@@ -319,6 +323,12 @@ const planReleaseEntries = async (sourceDir, gitSha) => {
     );
   }
   for (const resourceRoot of API_BOOTSTRAP_RESOURCE_ROOTS) {
+    for (const releasePath of await walkFiles(sourceDir, resourceRoot)) {
+      addEntry(entries, releasePath, path.join(sourceDir, ...releasePath.split("/")));
+    }
+  }
+  for (const resourceRoot of API_OPTIONAL_RESOURCE_ROOTS) {
+    if (!(await pathExists(path.join(sourceDir, ...resourceRoot.split("/"))))) continue;
     for (const releasePath of await walkFiles(sourceDir, resourceRoot)) {
       addEntry(entries, releasePath, path.join(sourceDir, ...releasePath.split("/")));
     }
