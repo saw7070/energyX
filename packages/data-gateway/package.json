@@ -10,7 +10,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit false"
   },
   "dependencies": {
-    "@elastic/elasticsearch": "^9.5.1",
+    "@elastic/elasticsearch": "^9.6.1",
     "@google-cloud/bigquery": "^8.3.1",
     "@datafoundry/artifacts": "0.2.0",
     "@datafoundry/contracts": "0.2.0",
@@ -18,15 +18,15 @@
     "@opensearch-project/opensearch": "^3.10.0",
     "duckdb": "^1.4.4",
     "hive-driver": "^1.0.1",
-    "mongodb": "^7.10.0",
-    "mssql": "^12.8.4",
-    "mysql2": "^3.26.1",
+    "mongodb": "^7.10.1",
+    "mssql": "^12.8.9",
+    "mysql2": "^3.27.0",
     "odbc": "^2.6.0",
     "oracledb": "^7.0.0",
     "pg": "^8.23.1",
-    "read-excel-file": "^9.3.14",
+    "read-excel-file": "^9.3.29",
     "redis": "^6.4.0",
-    "snowflake-sdk": "^3.4.1",
+    "snowflake-sdk": "^3.5.0",
     "unzipper": "^0.12.5"
   },
   "devDependencies": {
