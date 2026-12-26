@@ -8,7 +8,7 @@ import {
   billingDefaults,
   billingMonth,
   calculateBillingMonth,
-  issueBillingInvoices,
+  issueCheckedBillingInvoices,
   loadBillingSetup,
   prepareBillingMonth,
   siteHolidaysOffPeak,
@@ -30,8 +30,8 @@ import { resolveEnergyProjectCapabilities } from "./energy-project-capabilities.
  *   DELETE projects/:id/billing/rooms|common-areas|tenants/:itemId   remove one
  *   GET    projects/:id/billing/months/:month           the month worked out from the readings, and its invoices
  *   POST   projects/:id/billing/months/:month/prepare   save the month's bills as draft invoices
- *   POST   projects/:id/billing/months/:month/issue     issue its drafts ({ invoiceIds? }); emails them too when the
- *                                                       settings ask for it
+ *   POST   projects/:id/billing/months/:month/issue     issue its drafts ({ invoiceIds? }) whose period is over and that
+ *                                                       still match the readings; emails them too when the settings ask
  *   POST   projects/:id/billing/months/:month/email     email every issued invoice of the month to its tenant
  *   GET    projects/:id/billing/months/:month/pdf       its issued invoices in one PDF (drafts with ?drafts=1)
  *   GET    projects/:id/billing/invoices/:invoiceId/pdf one invoice as a PDF
@@ -106,7 +106,7 @@ export const handleBillingApi = async (
     if (rest.length === 3 && rest[2] === "issue" && method === "POST") {
       const input = await body();
       const invoiceIds = Array.isArray(input.invoiceIds) ? input.invoiceIds.filter((id): id is string => typeof id === "string") : undefined;
-      const issued = issueBillingInvoices({ metadataStore, projectId, monthKey: month.key, userId: user.id, issueDate: today, ...(invoiceIds ? { invoiceIds } : {}) });
+      const issued = await issueCheckedBillingInvoices({ ...read, ...(invoiceIds ? { invoiceIds } : {}) });
       const email = billing.getSettings(projectId)?.emailOnIssue && issued.length > 0
         ? await emailBillingInvoices({ metadataStore, projectId, invoices: issued, delivery: createMailDelivery(), trigger: "auto", userId: user.id, today })
         : undefined;
