@@ -82,6 +82,36 @@ describe("EnergyIQ billing store", () => {
     expect(() => billing.deleteTenant("site-b", tenant.id)).toThrow("ENERGYIQ_BILLING_TENANT_NOT_FOUND");
   });
 
+  it("refuses a meter billed twice and more tenants than a room has beds", () => {
+    const billing = metadata.energyIq.billing;
+    const room = billing.saveRoom("site-a", { name: "Room 1", beds: 2, meterIds: ["m1"] });
+    const other = billing.saveRoom("site-a", { name: "Room 2", meterIds: ["m2"] });
+    // A meter measures one room or one shared area; the place being edited may keep its own.
+    expect(() => billing.saveRoom("site-a", { name: "Room 3", meterIds: ["m3", "m1"] })).toThrow("ENERGYIQ_BILLING_METER_IN_USE_CONFLICT");
+    expect(() => billing.saveCommonArea("site-a", { name: "Kitchen", meterIds: ["m2"], roomIds: [room.id] })).toThrow("ENERGYIQ_BILLING_METER_IN_USE_CONFLICT");
+    const kitchen = billing.saveCommonArea("site-a", { name: "Kitchen", meterIds: ["k1"], roomIds: [room.id, other.id] });
+    expect(() => billing.saveRoom("site-a", { name: "Room 2", meterIds: ["m2", "k1"] }, other.id)).toThrow("ENERGYIQ_BILLING_METER_IN_USE_CONFLICT");
+    expect(billing.saveRoom("site-a", { name: "Room 1", beds: 2, meterIds: ["m1", "m4"] }, room.id).meterIds).toEqual(["m1", "m4"]);
+    expect(billing.saveCommonArea("site-a", { name: "Kitchen", meterIds: ["k1", "k2"], roomIds: [room.id] }, kitchen.id).meterIds).toEqual(["k1", "k2"]);
+    // Another site's meters are its own business.
+    expect(billing.saveRoom("site-b", { name: "Room 1", meterIds: ["m1"] }).meterIds).toEqual(["m1"]);
+
+    const aisha = billing.saveTenant("site-a", { name: "Aisha", roomId: room.id, moveIn: "2026-11-01", moveOut: "2026-11-20" });
+    billing.saveTenant("site-a", { name: "Ben", roomId: room.id, moveIn: "2026-11-01" });
+    expect(() => billing.saveTenant("site-a", { name: "Chen", roomId: room.id, moveIn: "2026-11-10" })).toThrow("ENERGYIQ_BILLING_ROOM_FULL_CONFLICT");
+    expect(() => billing.saveTenant("site-a", { name: "Chen", roomId: room.id, moveIn: "2026-10-01", moveOut: "2026-11-05" })).toThrow("ENERGYIQ_BILLING_ROOM_FULL_CONFLICT");
+    // The day one tenant leaves the next may arrive, and a stay that ended earlier is no clash.
+    const chen = billing.saveTenant("site-a", { name: "Chen", roomId: room.id, moveIn: "2026-11-20" });
+    expect(billing.saveTenant("site-a", { name: "Dev", roomId: room.id, moveIn: "2026-09-01", moveOut: "2026-10-31" }).name).toBe("Dev");
+    // Changing a tenant does not count that tenant against themselves, but may not push the room over either.
+    expect(billing.saveTenant("site-a", { ...chen, phone: "012" }, chen.id).phone).toBe("012");
+    expect(() => billing.saveTenant("site-a", { ...aisha, moveOut: "2026-11-25" }, aisha.id)).toThrow("ENERGYIQ_BILLING_ROOM_FULL_CONFLICT");
+    expect(() => billing.saveTenant("site-a", { ...chen, beds: 2 }, chen.id)).toThrow("ENERGYIQ_BILLING_ROOM_FULL_CONFLICT");
+    // A room cannot shrink below the beds its tenants hold at once.
+    expect(() => billing.saveRoom("site-a", { name: "Room 1", beds: 1, meterIds: ["m1"] }, room.id)).toThrow("ENERGYIQ_BILLING_BEDS_BELOW_TENANTS_CONFLICT");
+    expect(billing.saveRoom("site-a", { name: "Room 1", beds: 3, meterIds: ["m1"] }, room.id).beds).toBe(3);
+  });
+
   it("replaces drafts, numbers issued invoices in turn, and keeps issued and voided ones", () => {
     const billing = metadata.energyIq.billing;
     billing.saveSettings("site-a", { ...SETTINGS, paymentTermsDays: 7 }, "user-1");

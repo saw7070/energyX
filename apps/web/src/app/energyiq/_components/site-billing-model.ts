@@ -7,6 +7,7 @@ import type {
   EnergyBillingRoomDto,
   EnergyBillingRoomInputDto,
   EnergyBillingSettingsInputDto,
+  EnergyBillingTenantBillDto,
   EnergyBillingTenantDto,
   EnergyBillingTenantInputDto,
 } from "../../../lib/config-api";
@@ -216,3 +217,38 @@ export const readFileAsDataUrl = (file: File): Promise<string> => new Promise((r
   reader.onerror = () => reject(reader.error ?? new Error("read failed"));
   reader.readAsDataURL(file);
 });
+
+/** A draft may be issued once the last day it covers is over at the site (the server refuses earlier). */
+export const draftPeriodOver = (invoice: Pick<EnergyBillingInvoiceDto, "periodTo">, today: string): boolean => invoice.periodTo < today;
+
+/** The first day a draft may be issued: the day after the last day it covers. */
+export const draftIssueDay = (invoice: Pick<EnergyBillingInvoiceDto, "periodTo">): string =>
+  new Date(Date.parse(`${invoice.periodTo}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+
+/** Whether a saved draft no longer matches the month as it works out now (the server refuses to issue it). */
+export const draftOutOfDate = (
+  invoice: Pick<EnergyBillingInvoiceDto, "tenantId" | "amount" | "periodFrom" | "periodTo">,
+  bills: ReadonlyArray<Pick<EnergyBillingTenantBillDto, "tenantId" | "amount" | "from" | "to">>,
+): boolean => {
+  const bill = bills.find(candidate => candidate.tenantId === invoice.tenantId);
+  return !bill || bill.from !== invoice.periodFrom || bill.to !== invoice.periodTo || cents(bill.amount) !== cents(invoice.amount);
+};
+
+export type BillingMonthRow = { tenantId: string; bill?: EnergyBillingTenantBillDto; invoice?: EnergyBillingInvoiceDto };
+
+/**
+ * The month's table: one row per tenant billed now, then every draft or issued invoice whose tenant is no longer
+ * billed this month (removed, or dates or room changed since), so an invoice never drops out of sight.
+ */
+export const billingMonthRows = (bills: readonly EnergyBillingTenantBillDto[], invoices: readonly EnergyBillingInvoiceDto[]): BillingMonthRow[] => {
+  const live = invoices.filter(invoice => invoice.status !== "void");
+  const billed = new Set(bills.map(bill => bill.tenantId));
+  return [
+    ...bills.map(bill => { const invoice = live.find(candidate => candidate.tenantId === bill.tenantId); return { tenantId: bill.tenantId, bill, ...(invoice ? { invoice } : {}) }; }),
+    ...live.filter(invoice => !billed.has(invoice.tenantId)).map(invoice => ({ tenantId: invoice.tenantId, invoice })),
+  ];
+};
+
+/** Which room or shared area already uses each meter, leaving out the place being edited. */
+export const metersInUse = (places: ReadonlyArray<{ id: string; name: string; meterIds: readonly string[] }>, ownId?: string): Map<string, string> =>
+  new Map(places.filter(place => place.id !== ownId).flatMap(place => place.meterIds.map(meterId => [meterId, place.name] as [string, string])));

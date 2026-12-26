@@ -344,6 +344,46 @@ export const issueBillingInvoices = (input: {
   return drafts.map((invoice) => billing.issueInvoice(input.projectId, invoice.id, input.userId, input.issueDate));
 };
 
+/**
+ * A draft may be issued once the last day it covers is over at the site. Before that its readings are not all in: the
+ * invoice would bill part of the period, and the rest would never be billed because the tenant then has an invoice.
+ */
+export const draftPeriodOver = (invoice: Pick<EnergyIqBillingInvoice, "periodTo">, today: string): boolean => invoice.periodTo < today;
+
+/**
+ * Whether a saved draft no longer matches the month as it works out now (readings arrived, a price, a tenant's dates
+ * or a room changed, or the tenant was removed). Issuing it would send figures nobody has just looked at.
+ */
+export const draftOutOfDate = (
+  invoice: Pick<EnergyIqBillingInvoice, "tenantId" | "amount" | "periodFrom" | "periodTo">,
+  bills: ReadonlyArray<Pick<TenantBill, "tenantId" | "amount" | "from" | "to">>,
+): boolean => {
+  const bill = bills.find((candidate) => candidate.tenantId === invoice.tenantId);
+  return !bill || bill.from !== invoice.periodFrom || bill.to !== invoice.periodTo || Math.round(bill.amount * 100) !== Math.round(invoice.amount * 100);
+};
+
+/**
+ * Issues the month's drafts as the Billing page does: only drafts whose period is over, and only while they still
+ * match the month as it works out now. Asked for by id, a draft that cannot be issued yet is an error; asked for the
+ * whole month, drafts still running are left as drafts.
+ */
+export const issueCheckedBillingInvoices = async (
+  input: Parameters<typeof calculateBillingMonth>[0] & { invoiceIds?: readonly string[] },
+): Promise<EnergyIqBillingInvoice[]> => {
+  const wanted = input.invoiceIds ? new Set(input.invoiceIds) : undefined;
+  const drafts = input.metadataStore.energyIq.billing.listInvoices(input.projectId, input.month.key)
+    .filter((invoice) => invoice.status === "draft" && (!wanted || wanted.has(invoice.id)));
+  const ready = drafts.filter((invoice) => draftPeriodOver(invoice, input.today));
+  if (ready.length < drafts.length && (wanted || ready.length === 0)) throw new Error("ENERGYIQ_BILLING_PERIOD_OPEN_CONFLICT");
+  if (ready.length === 0) return [];
+  const { calculation } = await calculateBillingMonth(input);
+  if (ready.some((invoice) => draftOutOfDate(invoice, calculation.bills))) throw new Error("ENERGYIQ_BILLING_DRAFTS_CHANGED_CONFLICT");
+  return issueBillingInvoices({
+    metadataStore: input.metadataStore, projectId: input.projectId, monthKey: input.month.key, userId: input.user.id,
+    issueDate: input.today, invoiceIds: ready.map((invoice) => invoice.id),
+  });
+};
+
 /** Whether a draft's figures rest on readings with gaps (days with none, or estimated). */
 export const invoiceHasReadingIssues = (invoice: EnergyIqBillingInvoice): boolean =>
   ((invoice.details as Partial<BillingInvoiceDetails>).readingIssues ?? []).length > 0;
