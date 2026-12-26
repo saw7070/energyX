@@ -380,7 +380,13 @@ it("closes and reopens follow-ups, keeping the advisor's notes in step", async (
   const done = await call("admin", ["follow-ups", id, "status"], { status: "done", note: "Confirmed on site." });
   expect(dataOf<{ state: ReportFeedbackState }>(done).state.followUps[0]).toMatchObject({ status: "done", note: "Confirmed on site." });
   expect(notes()).not.toContain("Follow up: Check lights");
-  expect(readEnergyProjectInformation(metadata, "viewer", "default", PROJECT).followUps).toEqual([expect.objectContaining({ text: "Check lights are off by 7:10.", status: "done" })]);
+  // Reports keep a closed follow-up for 31 days, counted from the real clock: read it on the day it was closed.
+  vi.useFakeTimers({ toFake: ["Date"], now: NOW });
+  try {
+    expect(readEnergyProjectInformation(metadata, "viewer", "default", PROJECT).followUps).toEqual([expect.objectContaining({ text: "Check lights are off by 7:10.", status: "done" })]);
+  } finally {
+    vi.useRealTimers();
+  }
   await call("admin", ["follow-ups", id, "status"], { status: "open" });
   expect(notes()).toContain("Coming up: Follow up: Check lights are off by 7:10.");
   expect((await call("viewer", ["follow-ups", id, "status"], { status: "dropped" })).status).toBe(403);
