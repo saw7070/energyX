@@ -342,6 +342,11 @@ export class EnergyIqBillingStore {
     const beds = wholeNumber(input.beds ?? 1, 1, 50, "ENERGYIQ_BILLING_BEDS_INVALID");
     const meterIds = stringList(input.meterIds, MAX_METERS_PER_PLACE, "ENERGYIQ_BILLING_METERS_INVALID");
     if (meterIds.length === 0) throw new Error("ENERGYIQ_BILLING_METERS_REQUIRED");
+    this.assertMetersFree(projectId, meterIds, existing?.id);
+    // Fewer beds than the room's tenants hold at once would bill them for beds that are not there.
+    if (existing && beds < mostBedsHeld(this.listTenants(projectId).filter((tenant) => tenant.roomId === existing.id))) {
+      throw new Error("ENERGYIQ_BILLING_BEDS_BELOW_TENANTS_CONFLICT");
+    }
     const at = now.toISOString();
     const id = existing?.id ?? `billing-room-${randomUUID()}`;
     this.db.prepare(`
@@ -349,6 +354,14 @@ export class EnergyIqBillingStore {
       ON CONFLICT (id) DO UPDATE SET name = excluded.name, beds = excluded.beds, meter_ids_json = excluded.meter_ids_json, updated_at = excluded.updated_at
     `).run(id, projectId, name, beds, JSON.stringify(meterIds), existing?.createdAt ?? at, at);
     return this.findOne<EnergyIqBillingRoom>("energyiq_billing_rooms", projectId, id, mapRoom, "ENERGYIQ_BILLING_ROOM_NOT_FOUND")!;
+  }
+
+  /** A meter measures one room or one common area: ticked for two, its use would be billed twice. */
+  private assertMetersFree(projectId: string, meterIds: readonly string[], ownId: string | undefined): void {
+    const taken = new Set([...this.listRooms(projectId), ...this.listCommonAreas(projectId)]
+      .filter((place) => place.id !== ownId)
+      .flatMap((place) => place.meterIds));
+    if (meterIds.some((id) => taken.has(id))) throw new Error("ENERGYIQ_BILLING_METER_IN_USE_CONFLICT");
   }
 
   /** A room with tenants, or served by a common area, cannot be removed until they are moved or removed. */
@@ -373,6 +386,7 @@ export class EnergyIqBillingStore {
     if (!name) throw new Error("ENERGYIQ_BILLING_COMMON_AREA_NAME_REQUIRED");
     const meterIds = stringList(input.meterIds, MAX_METERS_PER_PLACE, "ENERGYIQ_BILLING_METERS_INVALID");
     if (meterIds.length === 0) throw new Error("ENERGYIQ_BILLING_METERS_REQUIRED");
+    this.assertMetersFree(projectId, meterIds, existing?.id);
     const roomIds = stringList(input.roomIds, MAX_ROOMS, "ENERGYIQ_BILLING_ROOMS_INVALID");
     if (roomIds.length === 0) throw new Error("ENERGYIQ_BILLING_ROOMS_REQUIRED");
     const known = new Set(this.listRooms(projectId).map((room) => room.id));
@@ -417,6 +431,9 @@ export class EnergyIqBillingStore {
     if (!moveIn) throw new Error("ENERGYIQ_BILLING_MOVE_IN_REQUIRED");
     const moveOut = date(input.moveOut, "ENERGYIQ_BILLING_MOVE_OUT_INVALID");
     if (moveOut && moveOut < moveIn) throw new Error("ENERGYIQ_BILLING_MOVE_OUT_INVALID");
+    // The room's tenants may never hold more beds at once than it has, or the room's use would be split wrongly.
+    const others = this.listTenants(projectId).filter((tenant) => tenant.roomId === roomId && tenant.id !== existing?.id);
+    if (mostBedsHeld([...others, { beds, moveIn, ...(moveOut ? { moveOut } : {}) }]) > room.beds) throw new Error("ENERGYIQ_BILLING_ROOM_FULL_CONFLICT");
     const allowance = input.allowanceKwhPerMonth === null || input.allowanceKwhPerMonth === undefined || input.allowanceKwhPerMonth === ""
       ? undefined
       : Number(input.allowanceKwhPerMonth);
@@ -661,6 +678,16 @@ const price = (value: unknown, code: string): number | undefined => {
   if (!Number.isFinite(number) || number < 0 || number > 100) throw new Error(code);
   return number;
 };
+
+/**
+ * The most beds these tenants hold on any one day. A stay only starts to count on its move-in day, so the busiest day
+ * is always somebody's move-in day. The day one tenant moves out and the next moves in is a handover, not two tenants
+ * in the same bed.
+ */
+export const mostBedsHeld = (stays: ReadonlyArray<{ beds: number; moveIn: string; moveOut?: string }>): number =>
+  stays.reduce((most, arriving) => Math.max(most, stays
+    .filter((stay) => stay === arriving || (stay.moveIn <= arriving.moveIn && (stay.moveOut === undefined || stay.moveOut > arriving.moveIn)))
+    .reduce((beds, stay) => beds + stay.beds, 0)), 0);
 
 const wholeNumber = (value: unknown, min: number, max: number, code: string): number => {
   const number = Number(value);

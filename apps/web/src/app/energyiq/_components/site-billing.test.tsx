@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { configApi, ConfigApiError, type EnergyBillingInvoiceDto, type EnergyBillingMonthDto, type EnergyBillingOverviewDto } from "../../../lib/config-api";
 import { SiteBillingView } from "./site-billing";
 import {
-  billingMonthChoices, monthPaymentTotals, paymentDraft, paymentInput, paymentProblems, settingsDraft, settingsInput, settingsProblems, tenantDraft, tenantProblems,
+  billingMonthChoices, billingMonthRows, draftIssueDay, draftOutOfDate, draftPeriodOver, metersInUse, monthPaymentTotals, paymentDraft, paymentInput, paymentProblems, settingsDraft, settingsInput, settingsProblems, tenantDraft, tenantProblems,
 } from "./site-billing-model";
 import { pickerFrom } from "./site-changes-model";
 
@@ -20,7 +20,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.inn
 // A made-up hostel: two rooms, a shared kitchen, three tenants.
 const picker = pickerFrom({
   locations: [{ id: "site", name: "Sunrise Hostel", parentId: null }, { id: "l1", name: "Level 1", parentId: "site" }],
-  meters: [{ id: "m-a", name: "Room A meter", locationId: "l1" }, { id: "m-b", name: "Room B meter", locationId: "l1" }, { id: "m-k", name: "Kitchen meter", locationId: "l1" }],
+  meters: [{ id: "m-a", name: "Room A meter", locationId: "l1" }, { id: "m-b", name: "Room B meter", locationId: "l1" }, { id: "m-k", name: "Kitchen meter", locationId: "l1" }, { id: "m-s", name: "Spare meter", locationId: "l1" }],
 });
 const overview: EnergyBillingOverviewDto = {
   projectId: "hostel",
@@ -141,6 +141,52 @@ describe("Facility → Billing", () => {
     expect(view.host.textContent).toContain("Invoices issued.");
     expect(view.host.textContent).toContain("SR-00012");
     await view.unmount();
+  });
+
+  it("keeps every invoice in sight, shows what a draft will issue, and holds back drafts that are out of date or too early", async () => {
+    const chenBill = bill("t3", "Chen", 15, 300, 90, true);
+    // Ben's draft was prepared at 240 and the month now works out to 252. Chen's issued invoice stays although Chen
+    // is no longer billed this month (removed since). Aisha is not prepared yet.
+    vi.spyOn(configApi, "getEnergyBillingMonth").mockResolvedValue({
+      ...november,
+      calculation: { ...november.calculation, bills: november.calculation.bills.slice(0, 2), readingIssues: [] },
+      invoices: [
+        { ...november.invoices[1]!, amount: 240, details: { tenant: { name: "Ben", roomName: "Room B" }, bill: bill("t2", "Ben", 30, 800, 240) } },
+        { id: "i3", tenantId: "t3", periodKey: "2026-11", periodFrom: "2026-11-01", periodTo: "2026-11-15", status: "issued", number: "SR-00010", currency: "SGD", amount: 90,
+          details: { tenant: { name: "Chen", roomName: "Room B" }, bill: chenBill } },
+      ],
+    });
+    const view = await render();
+    await act(async () => { await Promise.resolve(); });
+    const rows = () => Array.from(view.host.querySelectorAll("tbody tr")).map(row => Array.from(row.querySelectorAll("td")).slice(0, 5).map(cell => cell.textContent));
+    expect(rows()).toEqual([
+      ["Aisha", "30", "820", "SGD 246.00", "Not prepared"],
+      ["Ben", "30", "800", "SGD 240.00", "DraftOut of date"],
+      ["ChenFinal billNo longer in this month's bills", "15", "300", "SGD 90.00", "SR-00010"],
+    ]);
+    expect(view.host.textContent).toContain("the drafts are out of date. Prepare the drafts again before issuing.");
+    expect(view.button("Issue 1 draft")!.disabled).toBe(true);
+    expect(view.button("Download the invoice for Chen")).toBeDefined();
+    expect(view.button("Void the invoice for Chen")).toBeDefined();
+    await view.unmount();
+
+    // December is still running on the 8th: a final bill that ended on the 5th can go out, the others wait.
+    const december = (tenantId: string, name: string, to: string, id: string): EnergyBillingInvoiceDto => ({
+      id, tenantId, periodKey: "2026-12", periodFrom: "2026-12-01", periodTo: to, status: "draft", currency: "SGD", amount: 10,
+      details: { tenant: { name, roomName: "Room A" }, bill: { ...bill(tenantId, name, 5, 30, 10, to !== "2026-12-31"), from: "2026-12-01", to } },
+    });
+    const drafts = [december("t1", "Aisha", "2026-12-31", "d1"), december("t2", "Ben", "2026-12-05", "d2")];
+    vi.mocked(configApi.getEnergyBillingMonth).mockResolvedValue({
+      ...november, month: { key: "2026-12", from: "2026-12-01", to: "2026-12-31" }, openDays: 24,
+      calculation: { ...november.calculation, bills: drafts.map(draft => draft.details.bill!), readingIssues: [] }, invoices: drafts,
+    });
+    const running = await render();
+    await act(async () => { await Promise.resolve(); });
+    expect(Array.from(running.host.querySelectorAll("tbody tr")).map(row => row.querySelectorAll("td")[4]!.textContent)).toEqual(["DraftCan be issued from Fri 1 Jan 2027", "Draft"]);
+    expect(running.host.textContent).toContain("A draft can be issued once the last day it covers is over.");
+    expect(running.button("Issue 1 draft")!.disabled).toBe(false);
+    expect(running.button("Issue 2 drafts")).toBeUndefined();
+    await running.unmount();
   });
 
   it("shows what has been paid on each invoice and the month's totals, and records and removes payments", async () => {
@@ -290,10 +336,18 @@ describe("Facility → Billing", () => {
     expect(view.host.textContent).toContain("Choose at least one meter.");
     expect(save).not.toHaveBeenCalled();
     await view.type("Room name", "Room C");
-    const meter = Array.from(view.host.querySelectorAll("form label")).find(item => item.textContent === "Room A meter")!.querySelector("input")!;
-    await act(async () => meter.click());
+    // A meter another room or shared area already bills cannot be ticked again: its use would be billed twice.
+    const choice = (text: string) => Array.from(view.host.querySelectorAll("form label")).find(item => item.textContent === text)!.querySelector("input")!;
+    expect(choice("Room A meter (used by Room A)").disabled).toBe(true);
+    expect(choice("Kitchen meter (used by Kitchen)").disabled).toBe(true);
+    await act(async () => choice("Spare meter").click());
     await view.submit();
-    expect(save).toHaveBeenCalledWith("hostel", "rooms", { name: "Room C", beds: 1, meterIds: ["m-a"] }, undefined);
+    expect(save).toHaveBeenCalledWith("hostel", "rooms", { name: "Room C", beds: 1, meterIds: ["m-s"] }, undefined);
+    // Editing a room, its own meter stays ticked and changeable.
+    await view.click("Edit Room A");
+    expect(choice("Room A meter").checked).toBe(true);
+    expect(choice("Room A meter").disabled).toBe(false);
+    expect(choice("Room B meter (used by Room B)").disabled).toBe(true);
     await view.unmount();
   });
 
@@ -333,6 +387,25 @@ describe("billing forms", () => {
     expect(paymentProblems({ ...draft, amount: "0" }, 146, "2026-12-08")).toEqual(["amount"]);
     expect(paymentInput({ amount: " 20.5 ", paidOn: "2026-12-01", method: " Cash ", note: "" })).toEqual({ amount: 20.5, paidOn: "2026-12-01", method: "Cash", note: "" });
     expect(monthPaymentTotals(paidNovember.invoices)).toEqual({ issued: 498, paid: 100, outstanding: 398, overdue: 146 });
+  });
+
+  it("knows when a draft may be issued and when it no longer matches the month", () => {
+    const draft = { tenantId: "t1", amount: 246, periodFrom: "2026-11-01", periodTo: "2026-11-30" };
+    expect(draftPeriodOver(draft, "2026-11-30")).toBe(false);
+    expect(draftPeriodOver(draft, "2026-12-01")).toBe(true);
+    expect(draftIssueDay(draft)).toBe("2026-12-01");
+    const live = { tenantId: "t1", amount: 246, from: "2026-11-01", to: "2026-11-30" };
+    expect(draftOutOfDate(draft, [live])).toBe(false);
+    expect(draftOutOfDate(draft, [{ ...live, amount: 246.004 }])).toBe(false);
+    expect(draftOutOfDate(draft, [{ ...live, amount: 246.01 }])).toBe(true);
+    expect(draftOutOfDate(draft, [{ ...live, to: "2026-11-20" }])).toBe(true);
+    expect(draftOutOfDate(draft, [])).toBe(true);
+    // Void invoices take no row; an invoice whose tenant is no longer billed keeps one.
+    const rows = billingMonthRows(november.calculation.bills.slice(0, 1), [
+      { ...november.invoices[0]!, id: "void", status: "void" }, november.invoices[0]!, november.invoices[1]!,
+    ]);
+    expect(rows.map(row => [row.tenantId, row.bill?.tenantName, row.invoice?.id])).toEqual([["t1", "Aisha", "i1"], ["t2", undefined, "i2"]]);
+    expect([...metersInUse([...overview.rooms, ...overview.commonAreas], "ra")]).toEqual([["m-b", "Room B"], ["m-k", "Kitchen"]]);
   });
 
   it("offers the last year of months and any with invoices, last month first", () => {

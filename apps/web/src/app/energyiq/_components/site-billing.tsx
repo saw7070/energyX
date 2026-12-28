@@ -24,6 +24,7 @@ import {
   areaDraft, areaInput, areaProblems, billingMonthChoices, invoiceEmailAddress, MAX_LOGO_BYTES, meterNames, monthPaymentTotals, paymentDraft,
   paymentInput, paymentProblems, readFileAsDataUrl, roomDraft, roomInput, roomProblems, settingsDraft, settingsInput, settingsProblems,
   tenantDraft, tenantInput, tenantProblems,
+  billingMonthRows, draftIssueDay, draftOutOfDate, draftPeriodOver, metersInUse,
   type AreaDraft, type PaymentDraft, type RoomDraft, type SettingsDraft, type TenantDraft,
 } from "./site-billing-model";
 import { siteBillingMessages } from "./site-billing-messages";
@@ -41,6 +42,11 @@ const BILLING_ERRORS: Array<[RegExp, BillingMessageKey]> = [
   [/ENERGYIQ_BILLING_PAYMENT_DATE_INVALID/, "errPaymentDate"],
   [/ENERGYIQ_BILLING_INVOICE_HAS_PAYMENTS/, "errHasPayments"],
   [/ENERGYIQ_BILLING_EMAIL_NOT_SET_UP/, "emailOff"],
+  [/ENERGYIQ_BILLING_METER_IN_USE/, "errMeterInUse"],
+  [/ENERGYIQ_BILLING_ROOM_FULL/, "errRoomFull"],
+  [/ENERGYIQ_BILLING_BEDS_BELOW_TENANTS/, "errBedsBelowTenants"],
+  [/ENERGYIQ_BILLING_PERIOD_OPEN/, "errPeriodOpen"],
+  [/ENERGYIQ_BILLING_DRAFTS_CHANGED/, "errDraftsChanged"],
 ];
 const billingError = (reason: unknown, t: T): string | null => {
   const text = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "";
@@ -238,10 +244,15 @@ function SettingsSection({ data, busy, onSave, t }: { data: EnergyBillingOvervie
   );
 }
 
-function MeterChoices({ picker, chosen, onToggle, t }: { picker: Picker; chosen: string[]; onToggle: (id: string, on: boolean) => void; t: T }) {
-  const box = (meter: { id: string; name: string }) => <label key={meter.id} className={styles.choice}>
-    <input type="checkbox" checked={chosen.includes(meter.id)} onChange={event => onToggle(meter.id, event.target.checked)} /><span title={meter.name}>{meter.name}</span>
-  </label>;
+/** `used` names the other room or shared area that already bills a meter: it cannot be ticked twice. */
+function MeterChoices({ picker, chosen, used, onToggle, t }: { picker: Picker; chosen: string[]; used: Map<string, string>; onToggle: (id: string, on: boolean) => void; t: T }) {
+  const box = (meter: { id: string; name: string }) => {
+    const place = chosen.includes(meter.id) ? undefined : used.get(meter.id);
+    return <label key={meter.id} className={styles.choice}>
+      <input type="checkbox" checked={chosen.includes(meter.id)} disabled={place !== undefined} onChange={event => onToggle(meter.id, event.target.checked)} />
+      <span title={meter.name}>{meter.name}{place !== undefined && <small className={styles.hint}> ({t("meterUsedBy", { place })})</small>}</span>
+    </label>;
+  };
   if (!picker.groups.length && !picker.ungrouped.length) return <p className={styles.quiet}>{t("noMeters")}</p>;
   return <div className={styles.pickList}>
     {picker.groups.map(group => <div key={group.id} className={styles.group}><p className={styles.groupTitle}>{group.name}</p><div className={styles.choices}>{group.meters.map(box)}</div></div>)}
@@ -260,15 +271,16 @@ function RoomsSection({ data, picker, busy, onSave, onRemove, t }: {
   const roomNames = new Map(data.rooms.map(room => [room.id, room.name]));
   const meterList = (ids: string[]) => ids.map(id => names.get(id) ?? id).join(", ");
   const done = (saved: boolean) => { if (saved) setEditing(null); };
+  const usedBy = (ownId?: string) => metersInUse([...data.rooms, ...data.commonAreas], ownId);
   return <>
     <div className={styles.block}>
       <div className={styles.blockHeader}><div><h4>{t("roomsTitle")}</h4><p>{t("roomsIntro")}</p></div>
         {editing === null && <button type="button" className={styles.primary} onClick={() => setEditing("room:new")}><EnergyIcon name="plus" className="h-4 w-4" />{t("addRoom")}</button>}</div>
-      {editing === "room:new" && <RoomForm initial={roomDraft(null)} picker={picker} busy={busy} t={t} onCancel={() => setEditing(null)} onSave={async draft => done(await onSave("rooms", roomInput(draft)))} />}
+      {editing === "room:new" && <RoomForm initial={roomDraft(null)} picker={picker} used={usedBy()} busy={busy} t={t} onCancel={() => setEditing(null)} onSave={async draft => done(await onSave("rooms", roomInput(draft)))} />}
       {data.rooms.length === 0 && editing !== "room:new" && <p className={styles.empty}>{t("noRooms")}</p>}
       <div className={styles.list}>
         {data.rooms.map(room => editing === `room:${room.id}`
-          ? <RoomForm key={room.id} initial={roomDraft(room)} picker={picker} busy={busy} t={t} onCancel={() => setEditing(null)} onSave={async draft => done(await onSave("rooms", roomInput(draft), room.id))} />
+          ? <RoomForm key={room.id} initial={roomDraft(room)} picker={picker} used={usedBy(room.id)} busy={busy} t={t} onCancel={() => setEditing(null)} onSave={async draft => done(await onSave("rooms", roomInput(draft), room.id))} />
           : <ItemCard key={room.id} title={room.name} lines={[room.beds === 1 ? t("bedsOne") : t("bedsCount", { count: room.beds }), meterList(room.meterIds)]} busy={busy || editing !== null} t={t}
             onEdit={() => setEditing(`room:${room.id}`)} onRemove={() => setRemoving({ kind: "rooms", id: room.id, name: room.name })} />)}
       </div>
@@ -276,11 +288,11 @@ function RoomsSection({ data, picker, busy, onSave, onRemove, t }: {
     <div className={styles.block}>
       <div className={styles.blockHeader}><div><h4>{t("areasTitle")}</h4><p>{t("areasIntro")}</p></div>
         {editing === null && data.rooms.length > 0 && <button type="button" className={styles.secondary} onClick={() => setEditing("area:new")}><EnergyIcon name="plus" className="h-4 w-4" />{t("addArea")}</button>}</div>
-      {editing === "area:new" && <AreaForm initial={areaDraft(null)} rooms={data.rooms} picker={picker} busy={busy} t={t} onCancel={() => setEditing(null)} onSave={async draft => done(await onSave("common-areas", areaInput(draft)))} />}
+      {editing === "area:new" && <AreaForm initial={areaDraft(null)} rooms={data.rooms} picker={picker} used={usedBy()} busy={busy} t={t} onCancel={() => setEditing(null)} onSave={async draft => done(await onSave("common-areas", areaInput(draft)))} />}
       {data.commonAreas.length === 0 && editing !== "area:new" && <p className={styles.quiet}>{t("noAreas")}</p>}
       <div className={styles.list}>
         {data.commonAreas.map((area: EnergyBillingCommonAreaDto) => editing === `area:${area.id}`
-          ? <AreaForm key={area.id} initial={areaDraft(area)} rooms={data.rooms} picker={picker} busy={busy} t={t} onCancel={() => setEditing(null)} onSave={async draft => done(await onSave("common-areas", areaInput(draft), area.id))} />
+          ? <AreaForm key={area.id} initial={areaDraft(area)} rooms={data.rooms} picker={picker} used={usedBy(area.id)} busy={busy} t={t} onCancel={() => setEditing(null)} onSave={async draft => done(await onSave("common-areas", areaInput(draft), area.id))} />
           : <ItemCard key={area.id} title={area.name} lines={[t("servesRooms", { rooms: area.roomIds.map(id => roomNames.get(id) ?? id).join(", ") }), area.split === "per_room" ? t("splitPerRoom") : t("splitPerBed"), meterList(area.meterIds)]}
             busy={busy || editing !== null} t={t} onEdit={() => setEditing(`area:${area.id}`)} onRemove={() => setRemoving({ kind: "common-areas", id: area.id, name: area.name })} />)}
       </div>
@@ -302,7 +314,7 @@ function ItemCard({ title, lines, busy, onEdit, onRemove, t }: { title: string; 
   </article>;
 }
 
-function RoomForm({ initial, picker, busy, onCancel, onSave, t }: { initial: RoomDraft; picker: Picker; busy: boolean; onCancel: () => void; onSave: (draft: RoomDraft) => Promise<void>; t: T }) {
+function RoomForm({ initial, picker, used, busy, onCancel, onSave, t }: { initial: RoomDraft; picker: Picker; used: Map<string, string>; busy: boolean; onCancel: () => void; onSave: (draft: RoomDraft) => Promise<void>; t: T }) {
   const [draft, setDraft] = useState(initial);
   const [tried, setTried] = useState(false);
   const problems = roomProblems(draft);
@@ -314,15 +326,15 @@ function RoomForm({ initial, picker, busy, onCancel, onSave, t }: { initial: Roo
       <Field label={t("beds")} problem={shown.includes("beds") ? t("problemBeds") : null}><input inputMode="numeric" value={draft.beds} onChange={event => setDraft({ ...draft, beds: event.target.value })} /></Field>
     </div>
     <fieldset className={styles.fieldset}><legend>{t("meters")}</legend>
-      <MeterChoices picker={picker} chosen={draft.meterIds} t={t} onToggle={(id, on) => setDraft(current => ({ ...current, meterIds: on ? [...current.meterIds, id] : current.meterIds.filter(other => other !== id) }))} />
+      <MeterChoices picker={picker} chosen={draft.meterIds} used={used} t={t} onToggle={(id, on) => setDraft(current => ({ ...current, meterIds: on ? [...current.meterIds, id] : current.meterIds.filter(other => other !== id) }))} />
       {shown.includes("meters") && <small role="alert" className={styles.bad}>{t("problemMeters")}</small>}
     </fieldset>
     <div className={styles.actions}><button type="button" className={styles.secondary} onClick={onCancel}>{t("cancel")}</button><button type="submit" className={styles.primary} disabled={busy}>{t("save")}</button></div>
   </form>;
 }
 
-function AreaForm({ initial, rooms, picker, busy, onCancel, onSave, t }: {
-  initial: AreaDraft; rooms: EnergyBillingRoomDto[]; picker: Picker; busy: boolean; onCancel: () => void; onSave: (draft: AreaDraft) => Promise<void>; t: T;
+function AreaForm({ initial, rooms, picker, used, busy, onCancel, onSave, t }: {
+  initial: AreaDraft; rooms: EnergyBillingRoomDto[]; picker: Picker; used: Map<string, string>; busy: boolean; onCancel: () => void; onSave: (draft: AreaDraft) => Promise<void>; t: T;
 }) {
   const [draft, setDraft] = useState(initial);
   const [tried, setTried] = useState(false);
@@ -342,7 +354,7 @@ function AreaForm({ initial, rooms, picker, busy, onCancel, onSave, t }: {
       <label className={styles.choice}><input type="radio" name="split" checked={draft.split === "per_room"} onChange={() => setDraft({ ...draft, split: "per_room" })} />{t("splitPerRoom")}</label>
     </fieldset>
     <fieldset className={styles.fieldset}><legend>{t("meters")}</legend>
-      <MeterChoices picker={picker} chosen={draft.meterIds} t={t} onToggle={(id, on) => setDraft(current => ({ ...current, meterIds: on ? [...current.meterIds, id] : current.meterIds.filter(other => other !== id) }))} />
+      <MeterChoices picker={picker} chosen={draft.meterIds} used={used} t={t} onToggle={(id, on) => setDraft(current => ({ ...current, meterIds: on ? [...current.meterIds, id] : current.meterIds.filter(other => other !== id) }))} />
       {shown.includes("meters") && <small role="alert" className={styles.bad}>{t("problemMeters")}</small>}
     </fieldset>
     <div className={styles.actions}><button type="button" className={styles.secondary} onClick={onCancel}>{t("cancel")}</button><button type="submit" className={styles.primary} disabled={busy}>{t("save")}</button></div>
@@ -481,7 +493,11 @@ function InvoicesSection({ projectId, data, picker, busy, run, t }: { projectId:
 
   const drafts = view?.invoices.filter(invoice => invoice.status === "draft") ?? [];
   const issued = view?.invoices.filter(invoice => invoice.status === "issued") ?? [];
-  const current = (tenantId: string) => view?.invoices.find(invoice => invoice.tenantId === tenantId && invoice.status !== "void");
+  const rows = view ? billingMonthRows(view.calculation.bills, view.invoices) : [];
+  // Drafts the server will issue: their last day is over. Any draft that no longer matches the readings blocks issuing.
+  const ready = drafts.filter(invoice => draftPeriodOver(invoice, data.today));
+  const changed = new Set(view ? drafts.filter(invoice => draftOutOfDate(invoice, view.calculation.bills)).map(invoice => invoice.id) : []);
+  const readyChanged = ready.some(invoice => changed.has(invoice.id));
   const issues = view?.calculation.readingIssues ?? [];
   const totals = monthPaymentTotals(issued);
   const canEmail = data.emailMode !== "off";
@@ -530,32 +546,40 @@ function InvoicesSection({ projectId, data, picker, busy, run, t }: { projectId:
         {t("monthSummary", { issued: amount(totals.issued), paid: amount(totals.paid), outstanding: amount(totals.outstanding) })}
         {totals.overdue > 0 && <small className={styles.overdue}>{t("monthOverdue", { amount: amount(totals.overdue) })}</small>}
       </p>}
-      {view.calculation.bills.length === 0 ? <p className={styles.empty}>{t("noBills")}</p> : <div className={styles.tableWrap}><table className={styles.table}>
+      {changed.size > 0 && <div className={styles.warning} role="alert">{t("draftsChanged")}</div>}
+      {rows.length === 0 ? <p className={styles.empty}>{t("noBills")}</p> : <div className={styles.tableWrap}><table className={styles.table}>
         <thead><tr><th>{t("colTenant")}</th><th>{t("colDays")}</th><th>{t("colKwh")}</th><th>{t("colAmount")}</th><th>{t("colInvoice")}</th><th>{t("colPayment")}</th><th><span className="sr-only">{t("colInvoice")}</span></th></tr></thead>
-        <tbody>{view.calculation.bills.map(bill => {
-          const invoice = current(bill.tenantId);
-          const shown = invoice?.status === "issued" && invoice.details.bill ? invoice.details.bill : bill;
+        <tbody>{rows.map(({ tenantId, bill, invoice }) => {
+          // A saved invoice shows its own figures: they are what Issue sends, and what an issued invoice says.
+          const shown = invoice?.details.bill ?? bill;
+          if (!shown) return null;
+          const name = invoice?.details.tenant?.name ?? shown.tenantName;
           const address = invoice ? invoiceEmailAddress(invoice, data.tenants) : undefined;
           const isIssued = invoice?.status === "issued";
-          return <tr key={bill.tenantId}>
-            <td><strong>{bill.tenantName}</strong>{bill.finalBill && <small className={styles.tag}>{t("final")}</small>}</td>
+          const isDraft = invoice?.status === "draft";
+          return <tr key={invoice?.id ?? tenantId}>
+            <td><strong>{name}</strong>{shown.finalBill && <small className={styles.tag}>{t("final")}</small>}
+              {!bill && <small className={styles.hint}>{t("noLongerBilled")}</small>}</td>
             <td>{shown.days}</td>
             <td>{kwh(shown.chargeableKwh.peak + shown.chargeableKwh.offPeak)}</td>
-            <td>{amount(isIssued ? invoice.amount : bill.amount)}</td>
+            <td>{amount(invoice ? invoice.amount : shown.amount)}</td>
             <td><span className={styles.cellStack}>{invoice ? (isIssued ? t("statusIssued", { number: invoice.number ?? "" }) : t("statusDraft")) : <span className={styles.quiet}>{t("notPrepared")}</span>}
+              {invoice && isDraft && changed.has(invoice.id) && <small className={styles.bad}>{t("draftChanged")}</small>}
+              {invoice && isDraft && !draftPeriodOver(invoice, data.today) && <small className={styles.hint}>{t("issueFrom", { date: day(draftIssueDay(invoice)) })}</small>}
               {invoice && isIssued && emailState(invoice)}</span></td>
             <td>{paymentState(invoice)}</td>
             <td>{invoice && <div className={styles.rowActions}>
-              <button type="button" className={styles.ghost} disabled={busy} aria-label={t("downloadNamed", { name: bill.tenantName })} onClick={() => void download({ invoiceId: invoice.id })}>{t("downloadOne")}</button>
-              {isIssued && canEmail && address && <button type="button" className={styles.ghost} disabled={busy} aria-label={t("emailNamed", { name: bill.tenantName })}
-                onClick={() => setConfirm({ kind: "emailOne", invoice, name: bill.tenantName, email: address })}>{t("emailOne")}</button>}
-              {isIssued && <button type="button" className={styles.ghost} disabled={busy} aria-pressed={paying === invoice.id} aria-label={t("recordPaymentNamed", { name: bill.tenantName })}
+              <button type="button" className={styles.ghost} disabled={busy} aria-label={t("downloadNamed", { name })} onClick={() => void download({ invoiceId: invoice.id })}>{t("downloadOne")}</button>
+              {isIssued && canEmail && address && <button type="button" className={styles.ghost} disabled={busy} aria-label={t("emailNamed", { name })}
+                onClick={() => setConfirm({ kind: "emailOne", invoice, name, email: address })}>{t("emailOne")}</button>}
+              {isIssued && <button type="button" className={styles.ghost} disabled={busy} aria-pressed={paying === invoice.id} aria-label={t("recordPaymentNamed", { name })}
                 onClick={() => setPaying(paying === invoice.id ? null : invoice.id)}>{invoice.payment?.status === "paid" ? t("viewPayments") : t("recordPayment")}</button>}
-              <button type="button" className={styles.ghost} disabled={busy} aria-label={t("voidNamed", { name: bill.tenantName })} onClick={() => setConfirm({ kind: "void", invoice, name: bill.tenantName })}>{t("void")}</button>
+              <button type="button" className={styles.ghost} disabled={busy} aria-label={t("voidNamed", { name })} onClick={() => setConfirm({ kind: "void", invoice, name })}>{t("void")}</button>
             </div>}</td>
           </tr>;
         })}</tbody>
       </table></div>}
+      {drafts.length > ready.length && <p className={styles.note}>{t("issueLaterNote")}</p>}
       {payingInvoice && <PaymentsPanel key={`${payingInvoice.id}:${payingInvoice.payment?.payments.length ?? 0}`} invoice={payingInvoice} name={tenantName(payingInvoice)} today={data.today} busy={busy} t={t}
         onClose={() => setPaying(null)} onRecord={draft => recordPayment(payingInvoice, draft)} onRemove={payment => setConfirm({ kind: "removePayment", invoice: payingInvoice, payment })} />}
       {issued.length > 0 && data.emailMode !== "smtp" && <p className={styles.note}>{data.emailMode === "test" ? t("emailTestMode") : t("emailOff")}</p>}
@@ -563,12 +587,12 @@ function InvoicesSection({ projectId, data, picker, busy, run, t }: { projectId:
         {drafts.length > 0 && <button type="button" className={styles.secondary} disabled={busy} onClick={() => void download({ month, drafts: true })}>{t("downloadDrafts")}</button>}
         {issued.length > 0 && <button type="button" className={styles.secondary} disabled={busy} onClick={() => void download({ month })}>{t("downloadAll")}</button>}
         {issued.length > 0 && canEmail && <button type="button" className={styles.secondary} disabled={busy} onClick={() => setConfirm({ kind: "emailAll" })}>{t("emailAll")}</button>}
-        {view.calculation.bills.length > 0 && <button type="button" className={styles.secondary} disabled={busy} onClick={() => void prepare()}>{view.invoices.length ? t("prepareAgain") : t("prepare")}</button>}
-        {drafts.length > 0 && <button type="button" className={styles.primary} disabled={busy} onClick={() => setConfirm({ kind: "issue" })}>{drafts.length === 1 ? t("issueOne") : t("issueAll", { count: drafts.length })}</button>}
+        {(view.calculation.bills.length > 0 || drafts.length > 0) && <button type="button" className={styles.secondary} disabled={busy} onClick={() => void prepare()}>{view.invoices.length ? t("prepareAgain") : t("prepare")}</button>}
+        {ready.length > 0 && <button type="button" className={styles.primary} disabled={busy || readyChanged} onClick={() => setConfirm({ kind: "issue" })}>{ready.length === 1 ? t("issueOne") : t("issueAll", { count: ready.length })}</button>}
       </div>
     </>}
-    {confirm?.kind === "issue" && <ConfirmDialog title={t("issueTitle", { count: drafts.length })} body={`${t("issueBody")}${issues.length ? ` ${t("issueBodyIssues")}` : ""}`}
-      confirmLabel={drafts.length === 1 ? t("issueOne") : t("issueAll", { count: drafts.length })} cancelLabel={t("cancel")} busy={busy} onCancel={() => setConfirm(null)} onConfirm={() => void issue()} />}
+    {confirm?.kind === "issue" && <ConfirmDialog title={t("issueTitle", { count: ready.length })} body={`${t("issueBody")}${issues.length ? ` ${t("issueBodyIssues")}` : ""}`}
+      confirmLabel={ready.length === 1 ? t("issueOne") : t("issueAll", { count: ready.length })} cancelLabel={t("cancel")} busy={busy} onCancel={() => setConfirm(null)} onConfirm={() => void issue()} />}
     {confirm?.kind === "void" && <ConfirmDialog
       title={confirm.invoice.status === "issued" ? t("voidTitle", { number: confirm.invoice.number ?? "" }) : t("discardTitle")}
       body={confirm.invoice.status === "issued" ? t("voidBody") : t("discardBody")}

@@ -209,6 +209,47 @@ describe("tenant billing API", () => {
     expect(overview.months).toEqual([{ key: "2026-09", drafts: 0, issued: 3, voided: 1, issuedAmount: 648, paidAmount: 0, outstandingAmount: 648 }]);
   }, 120_000);
 
+  it("issues only drafts whose days are over and that still match the readings and settings", async () => {
+    await setUpSite();
+    const prepared = data<MonthView>(await call("POST", billing("months", "2026-09", "prepare")));
+    expect(prepared.invoices.map((invoice) => invoice.amount)).toEqual([306, 252, 90]);
+
+    // The price changes after the drafts were prepared: what would be issued is no longer what the month works out to.
+    await call("PUT", billing("settings"), { currency: "SGD", pricePerKwh: 0.4, issuerName: "Sunrise Hostel Pte Ltd", issuerDetails: "1 Example Road" });
+    const stale = await call("POST", billing("months", "2026-09", "issue"), {});
+    expect(stale.status).toBe(409);
+    expect(JSON.stringify(stale.body)).toContain("ENERGYIQ_BILLING_DRAFTS_CHANGED_CONFLICT");
+    expect(data<MonthView>(await call("GET", billing("months", "2026-09"))).invoices.every((invoice) => invoice.status === "draft")).toBe(true);
+    const again = data<MonthView>(await call("POST", billing("months", "2026-09", "prepare")));
+    expect(again.invoices.map((invoice) => invoice.amount)).toEqual([408, 336, 120]);
+
+    // A tenant removed after preparing takes their draft along; one whose dates changed leaves a draft that no longer fits.
+    const { tenants } = data<Overview>(await call("GET", billing()));
+    const chen = tenants.find((tenant) => tenant.name === "Chen")!;
+    await call("PUT", billing("tenants", chen.id), { ...chen, moveOut: "2026-09-20" });
+    expect((await call("POST", billing("months", "2026-09", "issue"), {})).status).toBe(409);
+    await call("POST", billing("months", "2026-09", "prepare"));
+    const issued = data<{ invoices: Invoice[] }>(await call("POST", billing("months", "2026-09", "issue"), {}));
+    expect(issued.invoices.map((invoice) => [invoice.details.tenant.name, invoice.status])).toEqual([["Aisha", "issued"], ["Ben", "issued"], ["Chen", "issued"]]);
+
+    // An issued invoice stays in its month when the tenant is removed afterwards.
+    await call("DELETE", billing("tenants", chen.id));
+    const afterRemoval = data<MonthView>(await call("GET", billing("months", "2026-09")));
+    expect(afterRemoval.calculation.bills.map((bill) => bill.tenantName)).toEqual(["Aisha", "Ben"]);
+    expect(afterRemoval.invoices.map((invoice) => [invoice.details.tenant.name, invoice.status])).toEqual([["Aisha", "issued"], ["Ben", "issued"], ["Chen", "issued"]]);
+
+    // This month is still running: its drafts cannot be issued, whether asked for the month or by id.
+    const thisMonth = siteToday("Asia/Singapore").slice(0, 7);
+    const running = data<MonthView>(await call("POST", billing("months", thisMonth, "prepare")));
+    expect(running.invoices.map((invoice) => invoice.status)).toEqual(["draft", "draft"]);
+    for (const body of [{}, { invoiceIds: [running.invoices[0]!.id] }]) {
+      const refused = await call("POST", billing("months", thisMonth, "issue"), body);
+      expect(refused.status).toBe(409);
+      expect(JSON.stringify(refused.body)).toContain("ENERGYIQ_BILLING_PERIOD_OPEN_CONFLICT");
+    }
+    expect(data<MonthView>(await call("GET", billing("months", thisMonth))).invoices.every((invoice) => invoice.status === "draft")).toBe(true);
+  }, 120_000);
+
   it("records payments, shows what each tenant still owes, and keeps money off void invoices", async () => {
     await setUpSite();
     const today = siteToday("Asia/Singapore");
